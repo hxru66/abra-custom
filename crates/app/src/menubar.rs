@@ -55,6 +55,8 @@ const SEARCH: u32 = 12;
 const WIFI: u32 = 13;
 const BATT: u32 = 14;
 const STAGEI: u32 = 15;
+const TRAY: u32 = 16;
+const T_TRAY: usize = 7;
 const NATIVE0: u32 = 50;
 const NATIVE_CMD: usize = 100_000;
 
@@ -595,7 +597,7 @@ impl Bar {
         if smart && !self.fullscreen {
             let fg = tracker::external_foreground();
             let ov = nacre_platform::wins::overlap::evaluate(fg, std::process::id(), (self.area.x, self.area.y, self.area.right(), self.area.y + self.h), self.area);
-            let busy = self.open.is_some() || self.tracking || self.edge;
+            let busy = self.open.is_some() || self.tracking || self.edge || shell::taskbar::tray_busy();
             hide_smart = ov.overlapped && !busy;
         }
         let want = !self.fullscreen && !hide_smart;
@@ -681,8 +683,11 @@ impl Bar {
         let mut right = vec![
             LItem { id: CLOCK, width: t(&self.clock_text(), BAR_W) },
             LItem { id: CTRL, width: icon_w },
-            LItem { id: SEARCH, width: icon_w },
         ];
+        if prefs::get().rail_tray { right.push(LItem { id: TRAY, width: icon_w }); }
+        right.extend([
+            LItem { id: SEARCH, width: icon_w },
+        ]);
         if prefs::get().stage {
             right.push(LItem { id: STAGEI, width: icon_w });
         }
@@ -991,6 +996,7 @@ impl Bar {
             match p.id {
                 CLOCK => self.draw_text(&clock, BAR_W, p.x, p.w, 1.0),
                 CTRL => self.draw_glyph("\u{E9E9}", cx, 13.0, 0.95),
+                TRAY => self.draw_glyph("\u{E70D}", cx, 12.0, 0.95),
                 SEARCH => self.draw_glyph("\u{E721}", cx, 13.0, 0.95),
                 STAGEI => self.draw_glyph("\u{E8A0}", cx, 13.0, 0.95),
                 WIFI => self.draw_wifi(cx),
@@ -1280,6 +1286,14 @@ impl Bar {
             return;
         }
         match id {
+            TRAY => {
+                self.close_menu();
+                crate::controlcenter::close();
+                if let Some((x, width)) = self.rect_of(TRAY) {
+                    shell::taskbar::open_tray(self.area, self.area.x + (x + width / 2.0) as i32, self.area.y + self.h);
+                    unsafe { SetTimer(Some(self.popup.hwnd), T_TRAY, 250, None); }
+                }
+            }
             CTRL => {
                 self.close_menu();
                 nacre_platform::wins::focus::dismiss_shell_flyout();
@@ -1517,6 +1531,14 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 b.relayout();
                 b.render();
             });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_TRAY => {
+            shell::taskbar::tray_tick();
+            if !shell::taskbar::tray_busy() {
+                let _ = KillTimer(Some(hwnd), T_TRAY);
+                with_bar(|b| b.apply_visibility());
+            }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_SIG => {
