@@ -566,12 +566,22 @@ impl Cc {
         let top = if inuse.is_empty() { 0.0 } else { 36.0 * dpi };
         let (pw, ph) = (gw, top + gh + 14.0 * dpi + btn_h + 4.0 * dpi);
         let mon = crate::services::rail_area().unwrap_or_else(|| nacre_platform::monitors::under_cursor().area);
-        let x = (mon.right() as f32 - pw - 10.0 * dpi) as i32;
-        let y = self.top + (6.0 * dpi) as i32;
-        let m = (8.0 * dpi).round();
+        let m = (12.0 * dpi).round();
+        let x = (mon.right() as f32 - pw - m - 10.0 * dpi) as i32;
+        let y = self.top + (6.0 * dpi + m) as i32;
         PAD.store(m.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let _ = popup.set_rect(x - m as i32, y - m as i32, (pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
-        let _ = popup.panel.set_rect(0.0, 0.0, 0.0, 0.0);
+        // A dedicated frosted backdrop behind the controls; independent of Deck transparency.
+        let mut backdrop = GlassParams::dark((pw + 2.0 * m, ph + 2.0 * m), 26.0 * dpi);
+        backdrop.blur_sigma = 32.0;
+        backdrop.tint = Color { A: 115, R: 20, G: 22, B: 30 };
+        backdrop.solid = Color { A: 250, R: 28, G: 30, B: 38 };
+        backdrop.highlight = 0.22;
+        let _ = popup.panel.set_params(backdrop);
+        let _ = popup.panel.set_radius(26.0 * dpi);
+        let conditions = nacre_platform::sys::conditions();
+        let tier = if !conditions.transparency || conditions.battery_saver || conditions.remote_session { Tier::Solid } else { Tier::Full };
+        let _ = popup.panel.set_tier(tier);
         let _ = popup.content.SetOffset(Vector3 { X: m, Y: m, Z: 0.0 });
         let content = popup.content.clone();
 

@@ -9,7 +9,6 @@ use crate::paths;
 use nacre_core::dock::items::{key_of, merge, package_family, Item, Pin};
 use nacre_core::dock::layout::{hit, layout, Layout, Metrics, Slot};
 use nacre_core::dock::reorder;
-use nacre_core::dock::ring::next_in_ring;
 use nacre_core::visibility::policy::{should_hide, Inputs, Mode};
 use nacre_platform::icons;
 use nacre_platform::wins::overlap::{self, Overlap};
@@ -1148,7 +1147,7 @@ impl Dock {
             t.hide();
         }
         if self.preview.as_ref().is_some_and(|p| p.is_visible()) {
-            timer(self.hwnd, TIMER_PCLOSE, 200);
+            timer(self.hwnd, TIMER_PCLOSE, 450);
         }
         if self.exprs_ok {
             self.set_influence(false);
@@ -1275,11 +1274,13 @@ impl Dock {
             Entry::App(i) => {
                 let Some(it) = self.items.get(i).cloned() else { return };
                 if it.running() {
-                    let target = if it.hwnds.len() > 1 {
-                        next_in_ring(&it.hwnds, focus::foreground()).unwrap_or(it.hwnds[0])
-                    } else {
-                        it.hwnds[0]
-                    };
+                    if it.hwnds.len() > 1 {
+                        self.hover = Some(idx);
+                        kill(self.hwnd, TIMER_PCLOSE);
+                        self.show_preview();
+                        return;
+                    }
+                    let target = it.hwnds[0];
                     let ok = self.activate_target(target);
                     log::line("dock", &format!("aktifkan {} hwnd={target} ok={ok}", it.name));
                 } else {
@@ -1892,7 +1893,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         PREVIEW_LEAVE => {
             with_dock(hwnd, |d| {
                 d.preview_hover = false;
-                timer(hwnd, TIMER_PCLOSE, 200);
+                timer(hwnd, TIMER_PCLOSE, 450);
             });
             LRESULT(0)
         }

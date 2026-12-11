@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use windows::core::w;
 use windows::Foundation::TimeSpan;
 use windows::UI::Composition::{
-    AnimationDelayBehavior, CompositionDrawingSurface, CompositionEasingFunction, CompositionObject, CompositionStretch, Compositor, ContainerVisual, SpriteVisual,
+    AnimationDelayBehavior, CompositionBitmapInterpolationMode, CompositionDrawingSurface, CompositionEasingFunction, CompositionObject, CompositionStretch, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -104,6 +104,36 @@ const SHADOW_MARGIN: i32 = 44;
 
 thread_local! {
     static FX: RefCell<Option<Fx>> = const { RefCell::new(None) };
+    // Small, RAM-only per-window thumbnails; never persist captured content to disk.
+    static PREVIEW_SHOTS: RefCell<Vec<(isize, nacre_platform::icons::Bitmap)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn preview_shot(hwnd: isize) -> Option<nacre_platform::icons::Bitmap> {
+    PREVIEW_SHOTS.with(|cache| cache.borrow().iter().find(|(h, _)| *h == hwnd).map(|(_, bmp)| bmp.clone()))
+}
+
+fn remember_preview(hwnd: isize, bmp: &nacre_platform::icons::Bitmap) {
+    if bmp.w == 0 || bmp.h == 0 || crate::stage::blank(bmp) {
+        return;
+    }
+    let scale = (400.0 / bmp.w as f32).min(250.0 / bmp.h as f32).min(1.0);
+    let w = ((bmp.w as f32 * scale).round() as u32).max(1);
+    let h = ((bmp.h as f32 * scale).round() as u32).max(1);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x * bmp.w / w).min(bmp.w - 1);
+            let sy = (y * bmp.h / h).min(bmp.h - 1);
+            let i = ((sy * bmp.w + sx) * 4) as usize;
+            bgra.extend_from_slice(&bmp.bgra[i..i + 4]);
+        }
+    }
+    PREVIEW_SHOTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|(h, _)| *h != hwnd);
+        cache.push((hwnd, nacre_platform::icons::Bitmap { w, h, bgra }));
+        if cache.len() > 12 { cache.remove(0); }
+    });
 }
 
 fn with_fx<R>(f: impl FnOnce(&mut Fx) -> R) -> Option<R> {
@@ -402,6 +432,7 @@ impl Fx {
             let sprite = self.comp.CreateSpriteVisual()?;
             let brush = self.comp.CreateSurfaceBrushWithSurface(&surface)?;
             brush.SetStretch(CompositionStretch::Fill)?;
+            let _ = brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::MagLinearMinLinearMipLinear);
             sprite.SetBrush(&brush)?;
             sprite.SetSize(Vector2 { X: ww, Y: wh })?;
             sprite.SetCenterPoint(Vector3 { X: ww / 2.0, Y: wh / 2.0, Z: 0.0 })?;
@@ -493,10 +524,12 @@ impl Fx {
         self.surface.root.Children()?.InsertAtTop(&root)?;
         let (dur, delay) = (span(ms), span(START_DELAY));
         let v3 = |p: (f32, f32), z: f32| Vector3 { X: p.0, Y: p.1, Z: z };
+        let linear = self.ease((0.0, 0.0), (1.0, 1.0))?;
         for i in 0..n {
             let s = self.comp.CreateSpriteVisual()?;
             let b = self.comp.CreateSurfaceBrushWithSurface(&surface)?;
             b.SetStretch(CompositionStretch::Fill)?;
+            let _ = b.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear);
             b.SetTransformMatrix(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: n as f32, M31: 0.0, M32: -(i as f32) * sh })?;
             s.SetBrush(&b)?;
             s.SetSize(Vector2 { X: w.w, Y: sh })?;
@@ -511,8 +544,8 @@ impl Fx {
             for k in 0..samples {
                 let t = k as f32 / (samples - 1) as f32;
                 let (o, sc) = genie::slice(i, n, genie::tau_at(t, reverse), w, ic);
-                ao.InsertKeyFrame(t, v3(o, 0.0))?;
-                asc.InsertKeyFrame(t, v3(sc, 1.0))?;
+                ao.InsertKeyFrameWithEasingFunction(t, v3(o, 0.0), &linear)?;
+                asc.InsertKeyFrameWithEasingFunction(t, v3(sc, 1.0), &linear)?;
             }
             for a in [&ao, &asc] {
                 a.SetDuration(dur)?;
@@ -526,11 +559,13 @@ impl Fx {
         let fade = self.comp.CreateScalarKeyFrameAnimation()?;
         if reverse {
             fade.InsertKeyFrame(0.0, 0.0)?;
-            fade.InsertKeyFrame(0.08, 1.0)?;
+            fade.InsertKeyFrame(0.10, 0.65)?;
+            fade.InsertKeyFrame(0.28, 1.0)?;
             fade.InsertKeyFrame(1.0, 1.0)?;
         } else {
             fade.InsertKeyFrame(0.0, 1.0)?;
-            fade.InsertKeyFrame(0.88, 1.0)?;
+            fade.InsertKeyFrame(0.65, 1.0)?;
+            fade.InsertKeyFrame(0.88, 0.55)?;
             fade.InsertKeyFrame(1.0, 0.0)?;
         }
         fade.SetDuration(dur)?;
@@ -628,6 +663,7 @@ impl Fx {
         }
         let t0 = std::time::Instant::now();
         let Some(shot) = snapshot::capture(h, 1) else { return };
+        remember_preview(h, &shot.bmp);
         let t_cap = t0.elapsed();
         if let Ok(surface) = self.gfx.surface_from_bgra(shot.bmp.w, shot.bmp.h, &shot.bmp.bgra) {
             log::line("fx", &format!("tangkap hwnd={h} {}x{} (px {}x{}) ambil={}ms unggah={}ms", shot.rect.2, shot.rect.3, shot.bmp.w, shot.bmp.h, t_cap.as_millis(), (t0.elapsed() - t_cap).as_millis()));
@@ -641,6 +677,9 @@ impl Fx {
 
     fn on_event(&mut self, event: u32, h: isize) {
         self.on_look_event(event, h);
+        if event == tracker::EV_DESTROY {
+            PREVIEW_SHOTS.with(|cache| cache.borrow_mut().retain(|(hwnd, _)| *hwnd != h));
+        }
         if !enabled() {
             return;
         }

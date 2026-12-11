@@ -112,7 +112,22 @@ impl Preview {
         for (i, (hwnd, title, minimized)) in windows.iter().take(n).enumerate() {
             let x0 = pad + i as i32 * (tw + pad);
             let thumb = if *minimized { None } else { thumbnail::register(self.popup.hwnd.0 as isize, *hwnd) };
-            if *minimized {
+            // Prefer a last-known real preview for minimized windows (or failed DWM registration).
+            let cached = if thumb.is_none() { crate::fx::preview_shot(*hwnd) } else { None };
+            let mut has_cached = false;
+            if let Some(bmp) = cached {
+                if let Ok(surface) = gfx.surface_from_bgra(bmp.w, bmp.h, &bmp.bgra) {
+                    let brush = comp.CreateSurfaceBrushWithSurface(&surface)?;
+                    brush.SetStretch(CompositionStretch::Uniform)?;
+                    let sprite = comp.CreateSpriteVisual()?;
+                    sprite.SetBrush(&brush)?;
+                    sprite.SetSize(Vector2 { X: tw as f32, Y: th as f32 })?;
+                    sprite.SetOffset(Vector3 { X: x0 as f32, Y: pad as f32, Z: 0.0 })?;
+                    self.popup.content.Children()?.InsertAtTop(&sprite)?;
+                    has_cached = true;
+                }
+            }
+            if thumb.is_none() && !has_cached {
                 if let Some(s) = icon {
                     let sz = (64.0 * d) as i32;
                     let brush = comp.CreateSurfaceBrushWithSurface(s)?;
