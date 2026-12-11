@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, SetWindowRgn};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, APPBARDATA,
@@ -104,6 +105,40 @@ fn park(h: HWND) {
     }
 }
 
+// The tray bridge only installs an empty region on a previously unshaped
+// primary taskbar. Clear that region on normal and crash recovery.
+fn taskbar_region_kind(h: HWND) -> Option<i32> {
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        if probe.is_invalid() { return None; }
+        let kind = GetWindowRgn(h, probe).0;
+        let _ = DeleteObject(probe.into());
+        Some(kind)
+    }
+}
+
+fn clear_empty_taskbar_region(h: HWND) {
+    if taskbar_region_kind(h) == Some(1) {
+        unsafe { let _ = SetWindowRgn(h, None, true); }
+    }
+}
+
+fn mask_taskbar(h: HWND) -> bool {
+    match taskbar_region_kind(h) {
+        Some(1) => true, // NULLREGION: already fully clipped
+        Some(0) => unsafe {
+            // No explicit region; do not overwrite a pre-existing custom shape.
+            let empty = CreateRectRgn(0, 0, 0, 0);
+            if empty.is_invalid() { return false; }
+            if SetWindowRgn(h, Some(empty), true) == 0 {
+                let _ = DeleteObject(empty.into());
+                false
+            } else { true }
+        },
+        _ => false,
+    }
+}
+
 fn place_and_show(h: HWND, rect: Option<Rect>) {
     unsafe {
         if let Some(r) = rect {
@@ -137,6 +172,8 @@ pub fn marker_exists(path: &Path) -> bool {
 pub fn restore_marker(m: &Marker) -> bool {
     let Some(p) = primary() else { return false };
     HIDDEN.store(false, Ordering::Relaxed);
+    // The crash guard also uses restore_marker; undo the temporary mask.
+    clear_empty_taskbar_region(p);
     abm_set_state(p, if m.abstate >= 0 { m.abstate } else { ABS_ALWAYSONTOP });
     place_and_show(p, m.primary);
     let mut ok = unsafe { IsWindowVisible(p).as_bool() } && rect_of(p).is_some_and(|r| r.is_placed());
@@ -304,9 +341,7 @@ unsafe extern "system" fn enforcer(
     }
     let c = class_of(hwnd);
     if c == PRIMARY_CLASS && tray_reveal_active() {
-        // Explorer may try to snap its taskbar back to a monitor edge.
-        // Keep the layout alive but never deliberately show it on screen.
-        keep_primary_offscreen(hwnd);
+        let _ = mask_taskbar(hwnd);
         return;
     }
     if (c == PRIMARY_CLASS || c == SECONDARY_CLASS) && !is_parked(hwnd) {
@@ -375,6 +410,7 @@ fn finish_tray_reveal() {
         if let Some(h) = primary() {
             abm_set_state(h, ABS_AUTOHIDE);
             park(h);
+            clear_empty_taskbar_region(h);
         }
         crate::log::line("tray", "temporary taskbar reveal restored");
     }
@@ -384,42 +420,35 @@ pub fn tray_tick() {
     if lock(&TRAY_REVEAL).as_ref().is_some_and(|t| *t <= Instant::now()) {
         finish_tray_reveal();
     } else if is_hidden() && tray_reveal_active() {
-        if let Some(h) = primary() { keep_primary_offscreen(h); }
+        if let Some(h) = primary() { let _ = mask_taskbar(h); }
     }
 }
 
 pub fn tray_busy() -> bool { TRAY_BUSY.load(Ordering::Acquire) }
 
-// Derive the parked position from the entire virtual desktop, not just the
-// primary monitor. This also handles screens with negative coordinates.
-fn offscreen_x(desktop_left: i32, width: i32) -> i32 {
-    desktop_left.saturating_sub(width.max(1)).saturating_sub(64)
-}
-
-fn keep_primary_offscreen(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW};
-    let Some(r) = rect_of(h) else { return };
-    let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let x = offscreen_x(left, r.right - r.left);
-    if r.left == x && r.top == top && unsafe { IsWindowVisible(h).as_bool() } { return; }
-    unsafe {
-        // Move AND show in one operation: never show at the saved desktop position.
-        let _ = SetWindowPos(h, None, x, top, 0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-}
-
 fn temporarily_reveal_primary() -> bool {
     let active = lock(&ACTIVE);
     if !is_hidden() { return true; }
-    if active.is_none() { return false; }
+    let Some(a) = active.as_ref() else { return false };
     let Some(h) = primary() else { return false };
+    let Some(r) = a.marker.primary.filter(|r| r.is_placed()) else { return false };
     renew_tray_reveal();
-    // No normal appbar state and no on-screen reveal. UIA Invoke does not
-    // require a physical click or an on-screen bounding rectangle.
-    keep_primary_offscreen(h);
-    crate::log::line("tray", "primary taskbar enabled offscreen");
+    // Keep the successful 6.1 layout, but clip painting and hit testing before
+    // Explorer is moved or shown. Do not show the taskbar if masking fails.
+    if !mask_taskbar(h) {
+        crate::log::line("tray", "could not mask taskbar; aborting invisible reveal");
+        return false;
+    }
+    abm_set_state(h, ABS_ALWAYSONTOP);
+    unsafe {
+        let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    if !mask_taskbar(h) {
+        park(h);
+        return false;
+    }
+    crate::log::line("tray", "primary taskbar layout restored with empty visual region");
     true
 }
 
@@ -567,8 +596,7 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
         }
     }
     let Some(h) = flyout else { return false };
-    // Anchor immediately at the Rail, then correct Explorer's initial
-    // animation/layout resets. Stop moving it before normal interaction.
+    // Move the actual flyout as early as possible and correct initial layout.
     anchor_overflow(h, area, x, top);
     for delay in [40, 80, 140] {
         std::thread::sleep(Duration::from_millis(delay));
@@ -603,7 +631,7 @@ pub fn open_tray(area: nacre_core::display::Area, x: i32, top: i32) {
         if !ok && !canceled {
             crate::log::line("tray", "native overflow unavailable after restoring taskbar and rediscovering UIA");
             unsafe {
-                let _ = MessageBoxW(None, w!("Windows could not open the hidden-icons menu. Enable Hidden icon menu in Windows taskbar settings, or use Show Windows taskbar / tray in ABRA."), w!("ABRA - System Tray"), MB_OK | MB_ICONINFORMATION);
+                let _ = MessageBoxW(None, w!("ABRA could not open the native tray without showing the taskbar. Use Show Windows taskbar / tray or the previous stable build. See the ABRA log for details."), w!("ABRA - System Tray"), MB_OK | MB_ICONINFORMATION);
             }
         }
     }).is_err() {
@@ -614,12 +642,6 @@ pub fn open_tray(area: nacre_core::display::Area, x: i32, top: i32) {
 #[cfg(test)]
 mod tray_bridge_tests {
     use super::*;
-    #[test]
-    fn parked_position_is_outside_virtual_desktop() {
-        assert!(offscreen_x(0, 1920) + 1920 < 0);
-        assert!(offscreen_x(-2560, 1920) + 1920 < -2560);
-    }
-
     #[test]
     fn recognizes_only_overflow_button_labels() {
         assert!(chevron_label("NotificationChevron", ""));
