@@ -5,7 +5,8 @@ use nacre_ui::gfx::Gfx;
 use nacre_ui::glass::GlassParams;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::w;
-use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, Compositor};
+use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, Compositor, SpriteVisual};
+use nacre_platform::hookthread::{HookThread, Kind};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -15,10 +16,22 @@ use windows_numerics::{Vector2, Vector3};
 pub const PREVIEW_CLICK: u32 = WM_APP + 7;
 pub const PREVIEW_ENTER: u32 = WM_APP + 8;
 pub const PREVIEW_LEAVE: u32 = WM_APP + 9;
+pub const PREVIEW_MOVE: u32 = WM_APP + 10;
+pub const PREVIEW_OUTSIDE: u32 = WM_APP + 11;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static INSIDE: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+        let packed = ((pt.y as i16 as u16 as u32) << 16) | pt.x as i16 as u16 as u32;
+        let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+        let _ = PostMessageW(Some(target), PREVIEW_OUTSIDE, WPARAM(0), LPARAM(packed as isize));
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
@@ -35,6 +48,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = TrackMouseEvent(&mut t);
                 let _ = PostMessageW(Some(target), PREVIEW_ENTER, WPARAM(0), LPARAM(0));
             }
+            let _ = PostMessageW(Some(target), PREVIEW_MOVE, WPARAM(0), l);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -43,7 +57,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let _ = PostMessageW(Some(target), PREVIEW_CLICK, WPARAM((l.0 as i16) as isize as usize), LPARAM(0));
+            let _ = PostMessageW(Some(target), PREVIEW_CLICK, WPARAM((l.0 as i16) as isize as usize), LPARAM((l.0 >> 16) as i16 as isize));
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w, l),
@@ -55,12 +69,15 @@ struct Cell {
     right: i32,
     hwnd: isize,
     thumb: Option<isize>,
+    close: (i32, i32, i32, i32),
+    close_visual: SpriteVisual,
 }
 
 pub struct Preview {
     popup: Popup,
     cells: Vec<Cell>,
     dpi: f32,
+    observer: Option<HookThread>,
 }
 
 impl Preview {
@@ -73,7 +90,7 @@ impl Preview {
             WINDOW_EX_STYLE(0),
             crate::prefs::glass((10.0, 10.0), 18.0 * dpi, crate::prefs::Role::Dark),
         )?;
-        Ok(Preview { popup, cells: vec![], dpi })
+        Ok(Preview { popup, cells: vec![], dpi, observer: None })
     }
 
     pub fn panel_mut(&mut self) -> &mut nacre_ui::glass::GlassPanel {
@@ -88,8 +105,27 @@ impl Preview {
         if !self.is_visible() { return false; }
         let mut point = windows::Win32::Foundation::POINT::default();
         if unsafe { GetCursorPos(&mut point) }.is_err() { return false; }
+        self.contains_point(point.x, point.y)
+    }
+
+    pub fn contains_point(&self, px: i32, py: i32) -> bool {
         let (x, y, w, h) = self.popup.rect;
-        point.x >= x && point.x < x + w && point.y >= y && point.y < y + h
+        self.is_visible() && px >= x && px < x + w && py >= y && py < y + h
+    }
+
+    pub fn set_locked(&mut self, locked: bool) {
+        if locked && self.observer.is_none() { self.observer = HookThread::start(Kind::Mouse, Some(outside_click)); }
+        if !locked { self.observer = None; }
+    }
+
+    pub fn hover_at(&self, x: i32) {
+        for c in &self.cells {
+            let _ = c.close_visual.SetOpacity(if x >= c.left && x < c.right { 1.0 } else { 0.0 });
+        }
+    }
+
+    pub fn close_hit(&self, x: i32, y: i32) -> Option<isize> {
+        self.cells.iter().find(|c| { let (l,t,r,b) = c.close; x >= l && x < r && y >= t && y < b }).map(|c| c.hwnd)
     }
 
     pub fn show(
@@ -110,11 +146,15 @@ impl Preview {
         let (tw, th) = ((200.0 * d) as i32, (125.0 * d) as i32);
         let (pad, gap, title_h) = ((12.0 * d) as i32, (6.0 * d) as i32, (20.0 * d) as i32);
         let w = pad + n as i32 * (tw + pad);
-        let h = pad + th + gap + title_h + pad;
+        let thumb_y = pad + (24.0 * d) as i32;
+        let h = thumb_y + th + gap + title_h + pad;
         let x = nacre_platform::monitors::at(cx, bottom - 1).area.clamp_x(cx - w / 2, w, 4);
         self.popup.set_rect(x, bottom - h, w, h)?;
         self.popup.panel.set_radius(18.0 * d)?;
+        self.popup.panel.set_params(super::menu::frosted_params(18.0 * d))?;
+        self.popup.panel.set_fringe(false)?;
         self.popup.show();
+        unsafe { let _ = SetWindowPos(self.popup.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
 
         let style = Style { px: (12.0 * d).round() as i32, weight: 500 };
         for (i, (hwnd, title, minimized)) in windows.iter().take(n).enumerate() {
@@ -130,7 +170,7 @@ impl Preview {
                     let sprite = comp.CreateSpriteVisual()?;
                     sprite.SetBrush(&brush)?;
                     sprite.SetSize(Vector2 { X: tw as f32, Y: th as f32 })?;
-                    sprite.SetOffset(Vector3 { X: x0 as f32, Y: pad as f32, Z: 0.0 })?;
+                    sprite.SetOffset(Vector3 { X: x0 as f32, Y: thumb_y as f32, Z: 0.0 })?;
                     self.popup.content.Children()?.InsertAtTop(&sprite)?;
                     has_cached = true;
                 }
@@ -143,7 +183,7 @@ impl Preview {
                     let sprite = comp.CreateSpriteVisual()?;
                     sprite.SetBrush(&brush)?;
                     sprite.SetSize(Vector2 { X: sz as f32, Y: sz as f32 })?;
-                    sprite.SetOffset(Vector3 { X: (x0 + (tw - sz) / 2) as f32, Y: (pad + (th - sz) / 2) as f32, Z: 0.0 })?;
+                    sprite.SetOffset(Vector3 { X: (x0 + (tw - sz) / 2) as f32, Y: (thumb_y + (th - sz) / 2) as f32, Z: 0.0 })?;
                     sprite.SetOpacity(0.55)?;
                     self.popup.content.Children()?.InsertAtTop(&sprite)?;
                 }
@@ -152,7 +192,7 @@ impl Preview {
                 let (sw, sh) = thumbnail::source_size(t).filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((tw, th));
                 let k = (tw as f32 / sw as f32).min(th as f32 / sh as f32).min(1.0);
                 let (dw, dh) = (((sw as f32 * k) as i32).max(1), ((sh as f32 * k) as i32).max(1));
-                let (dx, dy) = (x0 + (tw - dw) / 2, pad + (th - dh) / 2);
+                let (dx, dy) = (x0 + (tw - dw) / 2, thumb_y + (th - dh) / 2);
                 thumbnail::place(t, (dx, dy, dx + dw, dy + dh), 255);
             }
             if let Some(bmp) = render(title, &style, tw, title_h) {
@@ -162,10 +202,24 @@ impl Preview {
                 let sprite = comp.CreateSpriteVisual()?;
                 sprite.SetBrush(&brush)?;
                 sprite.SetSize(Vector2 { X: tw as f32, Y: title_h as f32 })?;
-                sprite.SetOffset(Vector3 { X: x0 as f32, Y: (pad + th + gap) as f32, Z: 0.0 })?;
+                sprite.SetOffset(Vector3 { X: x0 as f32, Y: (thumb_y + th + gap) as f32, Z: 0.0 })?;
                 self.popup.content.Children()?.InsertAtTop(&sprite)?;
             }
-            self.cells.push(Cell { left: x0 - pad / 2, right: x0 + tw + pad / 2, hwnd: *hwnd, thumb });
+            // Header above DWM thumbnail so the close control stays visible.
+            let side = (22.0 * d).round() as i32;
+            let cx = x0 + tw - side;
+            let close_visual = comp.CreateSpriteVisual()?;
+            if let Some(bmp) = render("×", &Style { px: (18.0 * d) as i32, weight: 600 }, side, side) {
+                let surface = gfx.surface_from_bgra(bmp.w, bmp.h, &bmp.bgra)?;
+                let brush = comp.CreateSurfaceBrushWithSurface(&surface)?;
+                brush.SetStretch(CompositionStretch::Uniform)?;
+                close_visual.SetBrush(&brush)?;
+            }
+            close_visual.SetSize(Vector2 { X: side as f32, Y: side as f32 })?;
+            close_visual.SetOffset(Vector3 { X: cx as f32, Y: pad as f32, Z: 0.0 })?;
+            close_visual.SetOpacity(0.0)?;
+            self.popup.content.Children()?.InsertAtTop(&close_visual)?;
+            self.cells.push(Cell { left: x0 - pad / 2, right: x0 + tw + pad / 2, hwnd: *hwnd, thumb, close: (cx, pad, cx + side, pad + side), close_visual });
         }
         Ok(())
     }
@@ -187,6 +241,7 @@ impl Preview {
 
     pub fn hide(&mut self) {
         INSIDE.store(false, Ordering::Relaxed);
+        self.observer = None;
         if self.popup.is_visible() || !self.cells.is_empty() {
             self.clear();
             self.popup.hide();

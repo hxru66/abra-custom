@@ -493,15 +493,12 @@ impl Cc {
     }
 
     fn glass(&self, parent: &ContainerVisual, r: Rect, radius: f32) -> Option<GlassPanel> {
-        // Matte controls on a single frosted backdrop.
-        let mut base = GlassParams::dark((r.2, r.3), radius);
-        base.solid = Color { A: 218, R: 42, G: 44, B: 50 };
-        base.rim = Color { A: 0, R: 255, G: 255, B: 255 };
-        base.highlight = 0.0;
-        base.liquify = false;
-        let p = GlassPanel::new(&self.comp, parent, base).ok()?;
-        let _ = p.set_tier(Tier::Solid);
-        let _ = p.set_fringe(false);
+        let look = prefs::look(prefs::Role::Dark);
+        let base = GlassParams::dark((r.2, r.3), radius);
+        let p = GlassPanel::new(&self.comp, parent, prefs::apply(base, &look)).ok()?;
+        let conditions = nacre_platform::sys::conditions();
+        let tier = if !conditions.transparency || conditions.battery_saver || conditions.remote_session { Tier::Solid } else { Tier::Full };
+        let _ = p.set_tier(tier);
         let _ = p.set_rect(r.0, r.1, r.2, r.3);
         let _ = p.set_radius(radius);
         Some(p)
@@ -544,37 +541,40 @@ impl Cc {
 
     fn build(&mut self) {
         let old = self.panel.take();
-        let dpi;
         let popup = match old {
             Some(mut p) => {
                 if let Ok(k) = p.popup.content.Children() {
                     let _ = k.RemoveAll();
                 }
                 p.panels.clear();
-                dpi = p.dpi;
                 p.popup
             }
             None => {
                 let base = GlassParams::dark((10.0, 10.0), 0.0);
                 let Ok(popup) = Popup::new(&self.comp, w!("AbraControlCenter"), Some(panel_proc), WINDOW_EX_STYLE(0), base) else { return };
-                dpi = unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0 * prefs::ui_scale();
                 popup
             }
         };
         let mut popup = popup;
-        let (cell, gap) = (82.0 * dpi, 14.0 * dpi);
+        let mon = crate::services::rail_area().unwrap_or_else(|| nacre_platform::monitors::under_cursor().area);
         let sizes = self.sizes.clone();
         let (placed, rows) = controls::layout_sized(&self.layout, &|k| *sizes.get(&k).unwrap_or(&k.default_size()));
-        let rows = if self.edit { rows + 2 } else { rows };
+        let rows = if self.edit { rows + 1 } else { rows };
+        let native = nacre_platform::monitors::at(mon.right() - 1, mon.y).scale() * prefs::ui_scale();
+        let height_units = (rows.max(1) as f32 * 96.0 + 102.0).max(if self.edit { 580.0 } else { 0.0 });
+        let width_units = if self.edit { 1050.0 } else { 408.0 };
+        let available_h = (mon.bottom() - self.top.max(mon.y) - 20).max(100) as f32;
+        let dpi = native.min(available_h / height_units).min((mon.w - 20).max(100) as f32 / width_units);
+        let (cell, gap) = (82.0 * dpi, 14.0 * dpi);
         let (gw, gh) = (4.0 * cell + 3.0 * gap, rows as f32 * cell + (rows.max(1) - 1) as f32 * gap);
         let btn_h = 34.0 * dpi;
         let inuse = if self.edit { Vec::new() } else { nacre_platform::privacy::active() };
         let top = if inuse.is_empty() { 0.0 } else { 36.0 * dpi };
         let (pw, ph) = (gw, top + gh + 14.0 * dpi + btn_h + 4.0 * dpi);
-        let mon = crate::services::rail_area().unwrap_or_else(|| nacre_platform::monitors::under_cursor().area);
         let m = (12.0 * dpi).round();
         let x = (mon.right() as f32 - pw - m - 10.0 * dpi) as i32;
-        let y = self.top + (6.0 * dpi + m) as i32;
+        let height = (ph + 2.0 * m).ceil() as i32;
+        let y = mon.clamp_y(self.top + (6.0 * dpi) as i32, height, 4) + m as i32;
         PAD.store(m.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let _ = popup.set_rect(x - m as i32, y - m as i32, (pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
         // A dedicated frosted backdrop behind the controls; independent of Deck transparency.
@@ -666,6 +666,14 @@ impl Cc {
         let rect = popup.rect;
         self.panel = Some(Panel { popup, dpi, cell, gap, mods, slots, edit_btn, panels, drag: None, slider: None, w: pw, chip, hover: None, preview: Vec::new(), shift: HashMap::new(), lift: (0.0, 0.0), resize: None, ghost: None });
         if self.edit {
+            if let Some(g) = self.gallery.as_mut() {
+                g.dpi = dpi;
+                let (gw, gh) = ((620.0 * dpi) as i32, (560.0 * dpi) as i32);
+                let gx = mon.clamp_x(rect.0 - gw - (16.0 * dpi) as i32, gw, 4);
+                let gy = mon.clamp_y(rect.1, gh, 4);
+                let _ = g.popup.set_rect(gx, gy, gw, gh);
+                let _ = g.popup.panel.set_radius(26.0 * dpi);
+            }
             nacre_platform::input::end_dismiss();
         } else {
             nacre_platform::input::begin_dismiss((rect.0, rect.1, rect.0 + rect.2, rect.1 + rect.3), hwnd.0 as isize, WM_CLOSE_CC);
@@ -1417,8 +1425,10 @@ impl Cc {
         let Ok(mut popup) = Popup::new_with(&self.comp, w!("AbraCcGallery"), Some(gallery_proc), WINDOW_EX_STYLE(0), prefs::apply(base, &look), true) else { return };
         let (gw, gh) = (620.0 * dpi, 560.0 * dpi);
         let rect = p.popup.rect;
-        let x = (rect.0 as f32 + pad() - gw - 16.0 * dpi).max(10.0 * dpi);
-        let _ = popup.set_rect(x as i32, rect.1 + pad() as i32, gw as i32, gh as i32);
+        let mon = nacre_platform::monitors::at(rect.0, rect.1).area;
+        let x = mon.clamp_x(rect.0 - gw as i32 - (16.0 * dpi) as i32, gw as i32, 4);
+        let y = mon.clamp_y(rect.1, gh as i32, 4);
+        let _ = popup.set_rect(x, y, gw as i32, gh as i32);
         let _ = popup.panel.set_radius(26.0 * dpi);
         self.gallery = Some(Gallery { popup, dpi, cat: None, query: String::new(), cards: vec![], cats: vec![], done: (0.0, 0.0, 0.0, 0.0), scroll: 0.0, content_h: 0.0, panels: vec![], conts: vec![], hover: None, tracking: false });
         self.refresh_gallery();
@@ -1540,7 +1550,8 @@ impl Cc {
 
     fn update_values(&mut self) {
         let Some(p) = self.panel.as_ref() else { return };
-        for m in &p.mods {
+        for (i, m) in p.mods.iter().enumerate() {
+            if p.slider == Some(i) { continue; }
             if let (Some(t), Some(f)) = (m.track, &m.fill) {
                 let frac = if m.placed.kind == Kind::Display { brightness::latest().map(|v| v as f32 / 100.0).unwrap_or(0.5) } else { audio::latest().level };
                 if m.vertical {
@@ -1564,12 +1575,23 @@ fn slider_value(t: Rect, vertical: bool, x: f32, y: f32, dpi: f32) -> f32 {
     }
 }
 
+fn resize_slider_fill(fill: &SpriteVisual, w: f32, h: f32) {
+    use windows::UI::Composition::{CompositionGeometricClip, CompositionRoundedRectangleGeometry};
+    let size = Vector2 { X: w.max(1.0), Y: h.max(1.0) };
+    let _ = fill.SetSize(size);
+    if let Ok(clip) = fill.Clip().and_then(|c| c.cast::<CompositionGeometricClip>()) {
+        if let Ok(geometry) = clip.Geometry().and_then(|g| g.cast::<CompositionRoundedRectangleGeometry>()) {
+            let _ = geometry.SetSize(size);
+        }
+    }
+}
+
 fn place_slider(fill: &SpriteVisual, thumb: &[SpriteVisual], t: Rect, frac: f32, dpi: f32) {
     let th = t.3 - 20.0 * dpi;
     let (kw, kh) = (KNOB.0 * dpi, KNOB.1 * dpi);
     let kx = nacre_core::hud::slider::pos_of(frac, t.0 + kw / 2.0, (t.2 - kw).max(1.0), false);
     let cy = t.1 + t.3 / 2.0;
-    let _ = fill.SetSize(Vector2 { X: (kx - t.0).max(th), Y: th });
+    resize_slider_fill(fill, (kx - t.0).max(th), th);
     for (j, s) in thumb.iter().enumerate() {
         let inset = [-1.0, 0.0, 1.5].get(j).copied().unwrap_or(0.0) * dpi;
         let _ = s.SetOffset(Vector3 { X: kx - kw / 2.0 + inset, Y: cy - kh / 2.0 + inset, Z: 0.0 });
@@ -1582,7 +1604,7 @@ fn place_slider_v(fill: &SpriteVisual, thumb: &[SpriteVisual], t: Rect, frac: f3
     let ky = nacre_core::hud::slider::pos_of(frac, t.1 + kh / 2.0, (t.3 - kh).max(1.0), true);
     let cx = t.0 + t.2 / 2.0;
     let _ = fill.SetOffset(Vector3 { X: cx - tw / 2.0, Y: ky, Z: 0.0 });
-    let _ = fill.SetSize(Vector2 { X: tw, Y: (t.1 + t.3 - ky).max(tw) });
+    resize_slider_fill(fill, tw, (t.1 + t.3 - ky).max(tw));
     for (j, s) in thumb.iter().enumerate() {
         let inset = [-1.0, 0.0, 1.5].get(j).copied().unwrap_or(0.0) * dpi;
         let _ = s.SetOffset(Vector3 { X: cx - kw / 2.0 + inset, Y: ky - kh / 2.0 + inset, Z: 0.0 });
@@ -1619,7 +1641,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 c.ssid = wifi::ssid();
-                if c.panel.is_some() && !c.edit {
+                if c.panel.as_ref().is_some_and(|p| p.slider.is_none()) && !c.edit {
                     c.build();
                 }
             });
@@ -1639,7 +1661,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         changed = true;
                     }
                 }
-                if changed && c.panel.is_some() && !c.edit {
+                if changed && c.panel.as_ref().is_some_and(|p| p.slider.is_none()) && !c.edit {
                     c.build();
                 }
             });
@@ -1783,6 +1805,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     Some(p) => (p.slider.take(), p.drag),
                     None => (None, None),
                 };
+                if let Some(i) = slider { c.set_slider(i, x, y, true); }
                 if let (Some(i), Some(p)) = (slider, c.panel.as_ref()) {
                     if let Some(m) = p.mods.get(i) {
                         raindrop(&c.comp, &m.thumb, false);

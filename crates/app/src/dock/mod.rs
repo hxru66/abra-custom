@@ -18,7 +18,7 @@ use nacre_ui::gfx::Gfx;
 use nacre_ui::glass::{GlassPanel, GlassParams, Tier};
 use nacre_ui::host::{Host, Surface};
 use menu::{Menu, MENU_CLOSE, MENU_PICK};
-use preview::{Preview, PREVIEW_CLICK, PREVIEW_ENTER, PREVIEW_LEAVE};
+use preview::{Preview, PREVIEW_CLICK, PREVIEW_ENTER, PREVIEW_LEAVE, PREVIEW_MOVE, PREVIEW_OUTSIDE};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -80,6 +80,9 @@ const CMD_TRASH_EMPTY: usize = 10;
 const CMD_STACK_FOLDER: usize = 11;
 const CMD_FORGET: usize = 12;
 const CMD_RESTART: usize = 13;
+const CMD_NEW_WINDOW: usize = 14;
+const CMD_PRIVATE_WINDOW: usize = 15;
+const CMD_WINDOW: usize = 20;
 const CMD_STACK: usize = 100;
 const RECENTS_KEEP: usize = 8;
 const RECENTS_SHOW: usize = 3;
@@ -193,6 +196,7 @@ pub struct Dock {
     edge_armed: bool,
     menu_open: bool,
     preview_hover: bool,
+    locked_preview: Option<String>,
     tier: Tier,
     strip: Option<Strip>,
     tooltip: Option<Tooltip>,
@@ -419,6 +423,7 @@ impl Dock {
                 edge_armed: false,
                 menu_open: false,
                 preview_hover: false,
+                locked_preview: None,
                 tier,
                 strip: if mode == Mode::Always { None } else { Strip::new(hwnd, STRIP_ENTER, STRIP_LEAVE).ok() },
                 tooltip: None,
@@ -580,7 +585,7 @@ impl Dock {
     }
 
     fn interacting(&self) -> bool {
-        self.tracking || self.preview_hover || self.menu_open || self.dragging.is_some() || self.grace
+        self.tracking || self.preview_hover || self.locked_preview.is_some() || self.menu_open || self.dragging.is_some() || self.grace
     }
 
     fn card_screen_rect(&self) -> (i32, i32, i32, i32) {
@@ -649,7 +654,7 @@ impl Dock {
 
     fn start_grace(&mut self) {
         self.grace = true;
-        timer(self.hwnd, TIMER_GRACE, 800);
+        timer(self.hwnd, TIMER_GRACE, 150);
     }
 
     pub fn refresh_windows(&mut self) {
@@ -666,6 +671,7 @@ impl Dock {
         if sig != self.signature {
             self.signature = sig;
             self.rebuild();
+            if self.locked_preview.is_some() { self.show_preview(); }
         }
         self.overlap = overlap::evaluate(tracker::external_foreground(), std::process::id(), self.card_screen_rect(), self.area);
         if self.overlap.fullscreen && crate::prefs::get().above_fullscreen {
@@ -998,6 +1004,7 @@ impl Dock {
     }
 
     fn hide_popups(&mut self) {
+        self.locked_preview = None;
         kill(self.hwnd, TIMER_TIP);
         kill(self.hwnd, TIMER_PREVIEW);
         kill(self.hwnd, TIMER_PCLOSE);
@@ -1019,7 +1026,7 @@ impl Dock {
 
     fn show_tooltip(&mut self) {
         let Some(slot) = self.hover else { return };
-        if self.dragging.is_some() || self.preview.as_ref().is_some_and(|p| p.is_visible()) {
+        if self.menu_open || self.locked_preview.is_some() || self.dragging.is_some() || self.preview.as_ref().is_some_and(|p| p.is_visible()) {
             return;
         }
         let label = match self.entries.get(slot) {
@@ -1052,10 +1059,12 @@ impl Dock {
     }
 
     fn show_preview(&mut self) {
-        let Some(slot) = self.hover else { return };
-        if self.dragging.is_some() {
-            return;
-        }
+        if self.dragging.is_some() || self.menu_open { return; }
+        let slot = if let Some(key) = &self.locked_preview {
+            self.items.iter().position(|it| &it.key == key && it.running())
+                .and_then(|i| self.entries.iter().position(|e| matches!(e, Entry::App(j) if *j == i)))
+        } else { self.hover };
+        let Some(slot) = slot else { self.hide_popups(); return };
         let Some(Entry::App(i)) = self.entries.get(slot).copied() else { return };
         let Some(it) = self.items.get(i) else { return };
         if !it.running() {
@@ -1078,7 +1087,7 @@ impl Dock {
             let bottom = top - (10.0 * self.dpi) as i32;
             if let Err(e) = p.show(&self.comp, &self.gfx, &wins, icon.as_ref(), cx, bottom) {
                 log::line("preview", &format!("gagal: {e}"));
-            }
+            } else { p.set_locked(self.locked_preview.is_some()); }
         }
     }
 
@@ -1088,6 +1097,7 @@ impl Dock {
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
+        if self.menu_open { return; }
         if self.press.is_some() {
             self.drag_update(x, y);
             return;
@@ -1101,7 +1111,12 @@ impl Dock {
             kill(self.hwnd, TIMER_GRACE);
         }
         let slot = self.entry_at(x).map(|(i, _)| i);
-        if slot != self.hover {
+        if self.locked_preview.is_some() {
+            self.hover = slot;
+            kill(self.hwnd, TIMER_TIP);
+            kill(self.hwnd, TIMER_PREVIEW);
+            kill(self.hwnd, TIMER_PCLOSE);
+        } else if slot != self.hover {
             self.hover = slot;
             if let Some(t) = &self.tooltip {
                 t.hide();
@@ -1122,7 +1137,7 @@ impl Dock {
                 }
             }
         }
-        if slot.is_none() && self.preview.as_ref().is_some_and(|p| p.is_visible()) {
+        if self.locked_preview.is_none() && slot.is_none() && self.preview.as_ref().is_some_and(|p| p.is_visible()) {
             self.hide_popups();
         }
         if self.cursor.is_some_and(|c| (c - x).abs() < 0.5) || (!self.exprs_ok && self.last_apply.elapsed() < Duration::from_millis(10)) {
@@ -1152,8 +1167,8 @@ impl Dock {
         if let Some(t) = &self.tooltip {
             t.hide();
         }
-        if self.preview.as_ref().is_some_and(|p| p.is_visible()) {
-            timer(self.hwnd, TIMER_PCLOSE, 450);
+        if self.locked_preview.is_none() && self.preview.as_ref().is_some_and(|p| p.is_visible()) {
+            timer(self.hwnd, TIMER_PCLOSE, 250);
         }
         if self.exprs_ok {
             self.set_influence(false);
@@ -1161,7 +1176,7 @@ impl Dock {
         } else {
             self.apply(None, true);
         }
-        timer(self.hwnd, TIMER_REGION, 450);
+        timer(self.hwnd, TIMER_REGION, 150);
         self.start_grace();
         self.update_visibility();
     }
@@ -1272,8 +1287,13 @@ impl Dock {
     }
 
     fn on_click(&mut self, x: f32) {
-        let Some((idx, entry)) = self.entry_at(x) else { return };
+        let Some((idx, entry)) = self.entry_at(x) else { self.hide_popups(); self.update_visibility(); return };
+        let same = match entry {
+            Entry::App(i) => self.items.get(i).is_some_and(|it| self.locked_preview.as_ref() == Some(&it.key)),
+            _ => false,
+        };
         self.hide_popups();
+        if same { self.update_visibility(); return; }
         match entry {
             Entry::Start => launch::toggle_start(self.start_open_at_press),
             Entry::Launchpad => crate::launchpad::toggle(),
@@ -1282,6 +1302,7 @@ impl Dock {
                 if it.running() {
                     if it.hwnds.len() > 1 {
                         self.hover = Some(idx);
+                        self.locked_preview = Some(it.key.clone());
                         kill(self.hwnd, TIMER_PCLOSE);
                         self.show_preview();
                         return;
@@ -1342,15 +1363,34 @@ impl Dock {
     }
 
     fn open_menu(&mut self, x: f32) {
+        let info = self.menu_info(x);
         self.menu_open = true;
         self.hide_popups();
-        let info = self.menu_info(x);
+        self.hover = None;
+        self.cursor = None;
+        if self.exprs_ok {
+            self.set_influence(false);
+            self.layout = layout(&self.slots, None, self.win.0 as f32, &self.m);
+        } else { self.apply(None, true); }
         let mut items = Vec::new();
         if info.trash {
             items.push(menu::Item::action(CMD_TRASH_OPEN, crate::prefs::tr("Buka"), true));
             items.push(menu::Item::action(CMD_TRASH_EMPTY, crate::prefs::tr("Kosongkan tempat sampah"), true));
         }
         if let Some(it) = &info.item {
+            if let Some((_, private)) = browser_tasks(&it.path) {
+                items.push(menu::Item::heading("Tasks"));
+                items.push(menu::Item::action(CMD_NEW_WINDOW, "New window", true));
+                items.push(menu::Item::action(CMD_PRIVATE_WINDOW, private, true));
+                items.push(menu::Item::separator());
+            }
+            if it.running() {
+                for (n, h) in it.hwnds.iter().take(6).enumerate() {
+                    let title: String = focus::title(*h).chars().take(55).collect();
+                    items.push(menu::Item::action(CMD_WINDOW + n, if title.is_empty() { &it.name } else { &title }, true));
+                }
+                items.push(menu::Item::separator());
+            }
             items.push(menu::Item::action(CMD_OPEN, crate::prefs::tr("Buka"), true));
             let can_pin = it.pinned || !it.path.contains('?');
             items.push(menu::Item::action(CMD_PIN, crate::prefs::tr(if it.pinned { "Hapus dari Deck" } else { "Simpan di Deck" }), can_pin));
@@ -1396,13 +1436,14 @@ impl Dock {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let bottom = self.win_pos.1 + self.card_y as i32 - (6.0 * self.dpi) as i32;
+        let bottom = self.win_pos.1 + (self.icon_y + self.m.icon - self.m.icon * self.m.max_scale - 10.0 * self.dpi) as i32;
         log::line("dock", &format!("menu: kursor=({},{}) bawah={bottom} dari klik x={x}", pt.x, pt.y));
         if let Some(m) = self.menu.as_mut() {
+            m.set_frosted(true);
             if let Err(e) = m.show(&self.comp, &self.gfx, items, pt.x, bottom) {
                 log::line("menu", &format!("gagal: {e}"));
                 self.on_menu_close();
-            }
+            } else { m.raise(); }
         } else {
             self.on_menu_close();
         }
@@ -1434,12 +1475,13 @@ impl Dock {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let bottom = self.win_pos.1 + self.card_y as i32 - (6.0 * self.dpi) as i32;
+        let bottom = self.win_pos.1 + (self.icon_y + self.m.icon - self.m.icon * self.m.max_scale - 10.0 * self.dpi) as i32;
         if let Some(m) = self.menu.as_mut() {
+            m.set_frosted(true);
             if let Err(e) = m.show(&self.comp, &self.gfx, items, pt.x, bottom) {
                 log::line("menu", &format!("gagal: {e}"));
                 self.on_menu_close();
-            }
+            } else { m.raise(); }
         } else {
             self.on_menu_close();
         }
@@ -1588,6 +1630,17 @@ impl Dock {
                     launch::open(&p);
                 }
             }
+            CMD_NEW_WINDOW | CMD_PRIVATE_WINDOW => {
+                if let Some(it) = &info.item {
+                    if let Some((args, _)) = browser_tasks(&it.path) {
+                        let path = it.path.split('?').next().unwrap_or(&it.path);
+                        launch::show(path, if cmd == CMD_NEW_WINDOW { "--new-window" } else { args });
+                    }
+                }
+            }
+            c if (CMD_WINDOW..CMD_WINDOW + 6).contains(&c) => {
+                if let Some(h) = info.item.as_ref().and_then(|it| it.hwnds.get(c - CMD_WINDOW)) { self.activate_target(*h); }
+            }
             CMD_OPEN => {
                 if let Some(it) = &info.item {
                     launch::open(&it.path);
@@ -1717,6 +1770,7 @@ impl Dock {
                 self.update_visibility();
             }
             TIMER_PCLOSE => {
+                if self.locked_preview.is_some() { return; }
                 let over_preview = self.preview.as_ref().is_some_and(|p| p.contains_cursor());
                 self.preview_hover = over_preview;
                 if !over_preview && (!self.tracking || self.hover.is_none()) {
@@ -1772,7 +1826,8 @@ impl Dock {
         }
     }
 
-    fn on_preview_click(&mut self, x: i32) {
+    fn on_preview_click(&mut self, x: i32, y: i32) {
+        if let Some(h) = self.preview.as_ref().and_then(|p| p.close_hit(x, y)) { focus::request_close(h); return; }
         let target = self.preview.as_ref().and_then(|p| p.hit(x));
         if let Some(h) = target {
             let ok = self.activate_target(h);
@@ -1780,6 +1835,16 @@ impl Dock {
         }
         self.hide_popups();
         self.start_grace();
+    }
+}
+
+// Curated tasks, not a reader of private Explorer Jump Lists.
+fn browser_tasks(path: &str) -> Option<(&'static str, &'static str)> {
+    let path = path.split('?').next().unwrap_or(path);
+    match path.rsplit(['\\', '/']).next()?.to_ascii_lowercase().as_str() {
+        "chrome.exe" => Some(("--incognito", "New Incognito window")),
+        "msedge.exe" => Some(("--inprivate", "New InPrivate window")),
+        _ => None,
     }
 }
 
@@ -1901,13 +1966,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         PREVIEW_LEAVE => {
             with_dock(hwnd, |d| {
                 d.preview_hover = false;
-                timer(hwnd, TIMER_PCLOSE, 450);
+                if let Some(p) = d.preview.as_ref() { p.hover_at(-1); }
+                if d.locked_preview.is_none() { timer(hwnd, TIMER_PCLOSE, 250); }
+            });
+            LRESULT(0)
+        }
+        PREVIEW_MOVE => {
+            let x = lp.0 as i16 as i32;
+            with_dock(hwnd, |d| { if let Some(p) = &d.preview { p.hover_at(x); } });
+            LRESULT(0)
+        }
+        PREVIEW_OUTSIDE => {
+            let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+            with_dock(hwnd, |d| {
+                if d.locked_preview.is_none() { return; }
+                if d.preview.as_ref().is_some_and(|p| p.contains_point(x, y)) { return; }
+                let local = x - d.win_pos.0;
+                let in_dock = y >= d.win_pos.1 && y < d.win_pos.1 + d.win.1 && d.entry_at(local as f32).is_some();
+                if !in_dock { d.hide_popups(); d.update_visibility(); }
             });
             LRESULT(0)
         }
         PREVIEW_CLICK => {
-            let x = wp.0 as isize as i32;
-            with_dock(hwnd, |d| d.on_preview_click(x));
+            let (x, y) = (wp.0 as isize as i32, lp.0 as i32);
+            with_dock(hwnd, |d| d.on_preview_click(x, y));
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {

@@ -222,7 +222,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
+pub(super) fn frosted_params(radius: f32) -> GlassParams {
+    let mut p = GlassParams::dark((10.0, 10.0), radius);
+    p.blur_sigma = 28.0;
+    p.tint = Color { A: 200, R: 43, G: 45, B: 49 };
+    p.solid = Color { A: 255, R: 43, G: 45, B: 49 };
+    p.rim = Color { A: 22, R: 255, G: 255, B: 255 };
+    p.highlight = 0.0;
+    p.liquify = false;
+    p
+}
+
 pub struct Menu {
+    frosted: bool,
     target: HWND,
     popup: Popup,
     content: windows::UI::Composition::ContainerVisual,
@@ -246,8 +258,10 @@ impl Menu {
         let content = comp.CreateContainerVisual()?;
         popup.content.Children()?.InsertAtTop(&highlight)?;
         popup.content.Children()?.InsertAtTop(&content)?;
-        Ok(Menu { target: dock_hwnd, popup, content, highlight, dpi, card: None, closing: false, pop_at: Vector3 { X: 0.0, Y: 0.0, Z: 0.0 } })
+        Ok(Menu { frosted: false, target: dock_hwnd, popup, content, highlight, dpi, card: None, closing: false, pop_at: Vector3 { X: 0.0, Y: 0.0, Z: 0.0 } })
     }
+
+    pub fn set_frosted(&mut self, on: bool) { self.frosted = on; }
 
     pub fn set_card(&mut self, card: Option<Card>) {
         self.card = card;
@@ -305,8 +319,10 @@ impl Menu {
         let radius = card.map_or(13.0, |c| c.radius) * d;
         let look = crate::prefs::look(crate::prefs::Role::Themed);
         let base = GlassParams::dark((10.0, 10.0), radius);
-        let _ = self.popup.panel.set_params(crate::prefs::apply(base, &look));
-        let ink: [u8; 3] = if look.dark { [255, 255, 255] } else { [24, 24, 28] };
+        let params = if self.frosted { frosted_params(radius) } else { crate::prefs::apply(base, &look) };
+        let _ = self.popup.panel.set_params(params);
+        if self.frosted { let _ = self.popup.panel.set_fringe(false); }
+        let ink: [u8; 3] = if self.frosted || look.dark { [255, 255, 255] } else { [24, 24, 28] };
         let pad = card.map_or(6.0, |c| c.pad) * d;
         let (row_h, sep_h, text_px) = (24.0 * d, 11.0 * d, (14.0 * d).round() as i32);
         let style = Style { px: text_px, weight: 400 };
