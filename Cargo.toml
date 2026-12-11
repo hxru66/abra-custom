@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.1-custom.6.1"
+version = "0.6.1-custom.7"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 publish = false

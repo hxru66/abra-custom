@@ -6,7 +6,7 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::Foundation::POINTL;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
+use windows::Win32::Graphics::Gdi::{GetStockObject, WHITE_BRUSH, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -21,6 +21,9 @@ struct State {
     leave: u32,
     inside: bool,
     last: u64,
+    click: Option<(u32, bool)>,
+    pressed: bool,
+    double_ready: bool,
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -34,6 +37,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             s.inside = true;
             s.last = now;
+            if s.click.is_some() { let _ = SetLayeredWindowAttributes(h, COLORREF(0), 175, LWA_ALPHA); }
             let mut t = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -47,7 +51,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_MOUSELEAVE if !st.is_null() => {
             let s = &mut *st;
             s.inside = false;
+            s.pressed = false;
+            s.double_ready = false;
+            if s.click.is_some() { let _ = SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA); }
             let _ = PostMessageW(Some(s.target), s.leave, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !st.is_null() && (*st).click.is_some() => {
+            let s = &mut *st;
+            s.pressed = true;
+            s.double_ready = m == WM_LBUTTONDBLCLK;
+            LRESULT(0)
+        }
+        WM_LBUTTONUP if !st.is_null() && (*st).click.is_some() => {
+            let s = &mut *st;
+            if let Some((msg, double)) = s.click {
+                if s.pressed && (!double || s.double_ready) {
+                    let _ = PostMessageW(Some(s.target), msg, WPARAM(0), LPARAM(0));
+                }
+            }
+            s.pressed = false;
+            s.double_ready = false;
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -126,10 +150,11 @@ impl Strip {
             let class = w!("NacreEdgeStrip");
             REGISTER.call_once(|| {
                 RegisterClassW(&WNDCLASSW {
+                    style: CS_DBLCLKS,
                     lpfnWndProc: Some(proc),
                     hInstance: hi,
                     lpszClassName: class,
-                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                    hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
                     ..Default::default()
                 });
             });
@@ -141,7 +166,7 @@ impl Strip {
                 0, 0, 10, 2,
                 None, None, Some(hi), None,
             )?;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(State { target, enter, leave, inside: false, last: 0 })) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(State { target, enter, leave, inside: false, last: 0, click: None, pressed: false, double_ready: false })) as isize);
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;
             Ok(Strip { hwnd, target, drag: None })
         }
@@ -158,6 +183,21 @@ impl Strip {
         self
     }
 
+    pub fn configure_click(&self, click: Option<(u32, bool)>) {
+        unsafe {
+            let st = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut State;
+            if let Some(s) = st.as_mut() {
+                if s.click == click { return; }
+                s.click = click;
+                s.inside = false;
+                s.pressed = false;
+                s.double_ready = false;
+                s.last = 0;
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 1, LWA_ALPHA);
+            }
+        }
+    }
+
     pub fn place(&self, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -166,6 +206,17 @@ impl Strip {
 
     pub fn set_visible(&self, on: bool) {
         unsafe {
+            if on == IsWindowVisible(self.hwnd).as_bool() { return; }
+            if !on {
+                let st = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut State;
+                if let Some(s) = st.as_mut() {
+                    s.inside = false;
+                    s.pressed = false;
+                    s.double_ready = false;
+                    s.last = 0;
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 1, LWA_ALPHA);
+                }
+            }
             let _ = ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
     }

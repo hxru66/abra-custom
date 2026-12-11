@@ -5,6 +5,9 @@ use nacre_ui::gfx::Gfx;
 use nacre_ui::glass::GlassParams;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::w;
+use windows::UI::Color;
+use windows::Foundation::TimeSpan;
+use windows_core::{Interface, HSTRING};
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, Compositor, SpriteVisual};
 use nacre_platform::hookthread::{HookThread, Kind};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -71,6 +74,7 @@ struct Cell {
     thumb: Option<isize>,
     close: (i32, i32, i32, i32),
     close_visual: SpriteVisual,
+    highlight: windows::UI::Composition::ContainerVisual,
 }
 
 pub struct Preview {
@@ -78,6 +82,7 @@ pub struct Preview {
     cells: Vec<Cell>,
     dpi: f32,
     observer: Option<HookThread>,
+    hovered: std::cell::Cell<Option<usize>>,
 }
 
 impl Preview {
@@ -90,7 +95,7 @@ impl Preview {
             WINDOW_EX_STYLE(0),
             crate::prefs::glass((10.0, 10.0), 18.0 * dpi, crate::prefs::Role::Dark),
         )?;
-        Ok(Preview { popup, cells: vec![], dpi, observer: None })
+        Ok(Preview { popup, cells: vec![], dpi, observer: None, hovered: std::cell::Cell::new(None) })
     }
 
     pub fn panel_mut(&mut self) -> &mut nacre_ui::glass::GlassPanel {
@@ -118,9 +123,26 @@ impl Preview {
         if !locked { self.observer = None; }
     }
 
-    pub fn hover_at(&self, x: i32) {
-        for c in &self.cells {
-            let _ = c.close_visual.SetOpacity(if x >= c.left && x < c.right { 1.0 } else { 0.0 });
+    pub fn hover_at(&self, comp: &Compositor, x: i32, y: i32) {
+        let next = if y >= 0 && y < self.popup.rect.3 {
+            self.cells.iter().position(|c| x >= c.left && x < c.right)
+        } else { None };
+        let old = self.hovered.replace(next);
+        if old == next { return; }
+        for (i, c) in self.cells.iter().enumerate() {
+            let on = next == Some(i);
+            let _ = c.close_visual.SetOpacity(if on { 1.0 } else { 0.0 });
+            if old != Some(i) && !on { continue; }
+            let to = if on { 1.0 } else { 0.0 };
+            let prefs = crate::prefs::get();
+            let fade = || -> Result<()> {
+                if !prefs.anim || prefs.reduce_motion { return c.highlight.SetOpacity(to); }
+                let a = comp.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, to, &crate::motion::ease(comp)?)?;
+                a.SetDuration(TimeSpan { Duration: 150 * 10_000 })?;
+                c.highlight.cast::<windows::UI::Composition::CompositionObject>()?.StartAnimation(&HSTRING::from("Opacity"), &a)
+            };
+            if fade().is_err() { let _ = c.highlight.SetOpacity(to); }
         }
     }
 
@@ -159,6 +181,8 @@ impl Preview {
         let style = Style { px: (12.0 * d).round() as i32, weight: 500 };
         for (i, (hwnd, title, minimized)) in windows.iter().take(n).enumerate() {
             let x0 = pad + i as i32 * (tw + pad);
+            let highlight = preview_highlight(comp, x0 as f32 - pad as f32 * 0.42, pad as f32 * 0.45, tw as f32 + pad as f32 * 0.84, h as f32 - pad as f32 * 0.9, d)?;
+            self.popup.content.Children()?.InsertAtTop(&highlight)?;
             let thumb = if *minimized { None } else { thumbnail::register(self.popup.hwnd.0 as isize, *hwnd) };
             // Prefer a last-known real preview for minimized windows (or failed DWM registration).
             let cached = if thumb.is_none() { crate::fx::preview_shot(*hwnd) } else { None };
@@ -219,7 +243,7 @@ impl Preview {
             close_visual.SetOffset(Vector3 { X: cx as f32, Y: pad as f32, Z: 0.0 })?;
             close_visual.SetOpacity(0.0)?;
             self.popup.content.Children()?.InsertAtTop(&close_visual)?;
-            self.cells.push(Cell { left: x0 - pad / 2, right: x0 + tw + pad / 2, hwnd: *hwnd, thumb, close: (cx, pad, cx + side, pad + side), close_visual });
+            self.cells.push(Cell { left: x0 - pad / 2, right: x0 + tw + pad / 2, hwnd: *hwnd, thumb, close: (cx, pad, cx + side, pad + side), close_visual, highlight });
         }
         Ok(())
     }
@@ -229,6 +253,7 @@ impl Preview {
     }
 
     fn clear(&mut self) {
+        self.hovered.set(None);
         for c in self.cells.drain(..) {
             if let Some(t) = c.thumb {
                 thumbnail::unregister(t);
@@ -247,4 +272,34 @@ impl Preview {
             self.popup.hide();
         }
     }
+}
+
+
+// Draw the hover card behind the live DWM thumbnail, not over its pixels.
+// A rounded outer layer and inset fill create a soft one-pixel border.
+fn preview_highlight(comp: &Compositor, x: f32, y: f32, w: f32, h: f32, dpi: f32) -> Result<windows::UI::Composition::ContainerVisual> {
+    let group = comp.CreateContainerVisual()?;
+    group.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+    group.SetSize(Vector2 { X: w, Y: h })?;
+    group.SetOpacity(0.0)?;
+    let radius = 9.0 * dpi;
+    let inset = dpi.max(1.0);
+    for (margin, r, color) in [
+        (0.0, radius, Color { A: 55, R: 255, G: 255, B: 255 }),
+        (inset, (radius - inset).max(1.0), Color { A: 235, R: 55, G: 57, B: 62 }),
+    ] {
+        let size = Vector2 { X: w - 2.0 * margin, Y: h - 2.0 * margin };
+        let sprite = comp.CreateSpriteVisual()?;
+        sprite.SetSize(size)?;
+        sprite.SetOffset(Vector3 { X: margin, Y: margin, Z: 0.0 })?;
+        sprite.SetBrush(&comp.CreateColorBrushWithColor(color)?)?;
+        let geo = comp.CreateRoundedRectangleGeometry()?;
+        geo.SetSize(size)?;
+        geo.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        let clip = comp.CreateGeometricClip()?;
+        clip.SetGeometry(&geo)?;
+        sprite.SetClip(&clip)?;
+        group.Children()?.InsertAtTop(&sprite)?;
+    }
+    Ok(group)
 }

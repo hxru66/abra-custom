@@ -43,6 +43,7 @@ pub const WM_ICONS: u32 = WM_APP + 3;
 pub const WM_APPBAR_SYNC: u32 = WM_APP + 4;
 const STRIP_ENTER: u32 = WM_APP + 5;
 const STRIP_LEAVE: u32 = WM_APP + 6;
+const STRIP_CLICK: u32 = WM_APP + 16;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -194,6 +195,7 @@ pub struct Dock {
     overlap: Overlap,
     grace: bool,
     edge_armed: bool,
+    trigger: nacre_core::settings::DeckTrigger,
     menu_open: bool,
     preview_hover: bool,
     locked_preview: Option<String>,
@@ -421,6 +423,7 @@ impl Dock {
                 overlap: Overlap::default(),
                 grace: false,
                 edge_armed: false,
+                trigger: crate::prefs::get().deck_trigger,
                 menu_open: false,
                 preview_hover: false,
                 locked_preview: None,
@@ -598,8 +601,20 @@ impl Dock {
     }
 
     fn place_strip(&self) {
+        use nacre_core::settings::DeckTrigger;
         if let Some(s) = &self.strip {
-            s.place(self.win_pos.0, self.area.bottom() - 2, self.win.0, 2);
+            match self.trigger {
+                DeckTrigger::Hover => {
+                    s.configure_click(None);
+                    s.place(self.win_pos.0, self.area.bottom() - 2, self.win.0, 2);
+                }
+                DeckTrigger::Click | DeckTrigger::DoubleClick => {
+                    s.configure_click(Some((STRIP_CLICK, self.trigger == DeckTrigger::DoubleClick)));
+                    let w = ((120.0 * self.dpi).round() as i32).clamp(1, self.win.0.max(1));
+                    let h = ((6.0 * self.dpi).round() as i32).max(3);
+                    s.place(self.area.x + (self.area.w - w) / 2, self.area.bottom() - h, w, h);
+                }
+            }
         }
     }
 
@@ -611,7 +626,7 @@ impl Dock {
             return;
         }
         if let Some(s) = &self.strip {
-            s.set_visible(!self.overlap.fullscreen);
+            s.set_visible(!self.overlap.fullscreen && (self.trigger == nacre_core::settings::DeckTrigger::Hover || !self.shown || self.edge_armed));
         }
     }
 
@@ -633,7 +648,6 @@ impl Dock {
             revealing: self.revealing,
         };
         let hide = self.off || should_hide(self.opts.mode, &inputs);
-        self.sync_strip();
         if hide && self.shown {
             self.shown = false;
             self.hide_popups();
@@ -650,6 +664,7 @@ impl Dock {
             self.animate_stage(0.0);
             log::line("dock", "tampil");
         }
+        self.sync_strip();
     }
 
     fn start_grace(&mut self) {
@@ -966,6 +981,13 @@ impl Dock {
             self.sync_strip();
             self.update_visibility();
             log::line("dock", &format!("perilaku → {mode:?} cadangan={appbar}"));
+        }
+        if self.trigger != s.deck_trigger {
+            self.trigger = s.deck_trigger;
+            kill(self.hwnd, TIMER_DWELL);
+            self.edge_armed = false;
+            self.place_strip();
+            self.update_visibility();
         }
         self.apply_metrics();
         let (themed, dark) = (crate::prefs::look(crate::prefs::Role::Dock), crate::prefs::look(crate::prefs::Role::Dark));
@@ -1766,8 +1788,10 @@ impl Dock {
                 self.update_visibility();
             }
             TIMER_DWELL => {
-                self.edge_armed = true;
-                self.update_visibility();
+                if self.trigger == nacre_core::settings::DeckTrigger::Hover && !self.off && !self.overlap.fullscreen {
+                    self.edge_armed = true;
+                    self.update_visibility();
+                }
             }
             TIMER_PCLOSE => {
                 if self.locked_preview.is_some() { return; }
@@ -1812,9 +1836,16 @@ impl Dock {
     }
 
     fn on_strip_enter(&mut self) {
-        if self.opts.mode != Mode::Always {
+        if self.opts.mode != Mode::Always && self.trigger == nacre_core::settings::DeckTrigger::Hover {
             timer(self.hwnd, TIMER_DWELL, crate::prefs::get().dock_reveal.deck_ms());
         }
+    }
+
+    fn on_strip_click(&mut self) {
+        if self.off || self.overlap.fullscreen || self.opts.mode == Mode::Always || self.trigger == nacre_core::settings::DeckTrigger::Hover { return; }
+        kill(self.hwnd, TIMER_DWELL);
+        self.edge_armed = true;
+        self.update_visibility();
     }
 
     fn on_strip_leave(&mut self) {
@@ -1822,6 +1853,11 @@ impl Dock {
         if self.edge_armed {
             self.edge_armed = false;
             self.start_grace();
+            // Allow the pointer to cross the configured margin and the
+            // opening animation. Normal leave-from-Deck is still 150ms.
+            if self.trigger != nacre_core::settings::DeckTrigger::Hover {
+                timer(self.hwnd, TIMER_GRACE, 450);
+            }
             self.update_visibility();
         }
     }
@@ -1866,6 +1902,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             with_dock(hwnd, |d| {
+                if !d.shown && d.trigger != nacre_core::settings::DeckTrigger::Hover { return; }
                 if !d.tracking {
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1956,6 +1993,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with_dock(hwnd, |d| d.on_strip_leave());
             LRESULT(0)
         }
+        STRIP_CLICK => {
+            with_dock(hwnd, |d| d.on_strip_click());
+            LRESULT(0)
+        }
         PREVIEW_ENTER => {
             with_dock(hwnd, |d| {
                 d.preview_hover = true;
@@ -1966,14 +2007,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         PREVIEW_LEAVE => {
             with_dock(hwnd, |d| {
                 d.preview_hover = false;
-                if let Some(p) = d.preview.as_ref() { p.hover_at(-1); }
+                if let Some(p) = d.preview.as_ref() { p.hover_at(&d.comp, -1, -1); }
                 if d.locked_preview.is_none() { timer(hwnd, TIMER_PCLOSE, 250); }
             });
             LRESULT(0)
         }
         PREVIEW_MOVE => {
-            let x = lp.0 as i16 as i32;
-            with_dock(hwnd, |d| { if let Some(p) = &d.preview { p.hover_at(x); } });
+            let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+            with_dock(hwnd, |d| { if let Some(p) = &d.preview { p.hover_at(&d.comp, x, y); } });
             LRESULT(0)
         }
         PREVIEW_OUTSIDE => {

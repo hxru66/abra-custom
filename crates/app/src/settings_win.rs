@@ -105,6 +105,7 @@ enum Action {
     ReduceMotion,
     Meeting,
     Reveal(u8, nacre_core::settings::Reveal),
+    DeckTrigger(nacre_core::settings::DeckTrigger),
     CapLayout(nacre_core::notch::glance::Layout),
     CapDecor(nacre_core::notch::glance::Decor),
     CapToggle(u8),
@@ -940,6 +941,11 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Aktifkan Deck"), s.dock_enabled, Action::DockOn),
                         RowDef::Toggle(prefs::tr("Transparan"), s.dock_transparent, Action::DockTransparent),
                         RowDef::Seg(prefs::tr("Perilaku"), behaviors(true), beh_idx(s.dock)),
+                        RowDef::Seg(
+                            "Deck Trigger",
+                            nacre_core::settings::DeckTrigger::ALL.iter().map(|t| (t.title(), Action::DeckTrigger(*t))).collect(),
+                            nacre_core::settings::DeckTrigger::ALL.iter().position(|t| *t == s.deck_trigger).unwrap_or(1),
+                        ),
                         RowDef::Seg(prefs::tr("Efek minimize"), vec![(prefs::tr("Funnel"), Action::MinEffect(0)), (prefs::tr("Skala"), Action::MinEffect(1))], s.min_effect as usize),
                         RowDef::Toggle(prefs::tr("Ikon seragam (squircle)"), s.dock_plates, Action::DockPlates),
                         RowDef::Toggle(prefs::tr("Tumpukan Unduhan"), s.downloads_stack, Action::DownloadsStack),
@@ -1851,6 +1857,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::Font(f)) => prefs::update(|s| s.font = f),
                 Some(Action::ReduceMotion) => prefs::update(|s| s.reduce_motion = !s.reduce_motion),
                 Some(Action::Meeting) => prefs::update(|s| s.meeting_companion = !s.meeting_companion),
+                Some(Action::DeckTrigger(t)) => prefs::update(|s| s.deck_trigger = t),
                 Some(Action::Reveal(part, r)) => prefs::update(|s| match part {
                     0 => s.dock_reveal = r,
                     1 => s.rail_reveal = r,
