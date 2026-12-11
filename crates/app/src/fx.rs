@@ -136,6 +136,11 @@ fn remember_preview(hwnd: isize, bmp: &nacre_platform::icons::Bitmap) {
     });
 }
 
+fn mouse_drag_active() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+
 fn with_fx<R>(f: impl FnOnce(&mut Fx) -> R) -> Option<R> {
     FX.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
 }
@@ -588,6 +593,8 @@ impl Fx {
         if self.opened.len() > 600 {
             self.opened.retain(|x| focus::is_alive(*x));
         }
+        // Never park a newly detached tab while the mouse button is held.
+        if mouse_drag_active() { return; }
         self.end_open();
         let Some(target) = snapshot::frame_rect(h) else { return };
         flag(h);
@@ -611,6 +618,10 @@ impl Fx {
             return;
         };
         if playing {
+            return;
+        }
+        if mouse_drag_active() {
+            self.end_open();
             return;
         }
         if !focus::is_alive(h) || !park::is_parked(h) {

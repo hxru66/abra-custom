@@ -493,9 +493,15 @@ impl Cc {
     }
 
     fn glass(&self, parent: &ContainerVisual, r: Rect, radius: f32) -> Option<GlassPanel> {
-        let look = prefs::look(prefs::Role::Dark);
-        let base = GlassParams::dark((r.2, r.3), radius);
-        let p = GlassPanel::new(&self.comp, parent, prefs::apply(base, &look)).ok()?;
+        // Matte controls on a single frosted backdrop.
+        let mut base = GlassParams::dark((r.2, r.3), radius);
+        base.solid = Color { A: 218, R: 42, G: 44, B: 50 };
+        base.rim = Color { A: 0, R: 255, G: 255, B: 255 };
+        base.highlight = 0.0;
+        base.liquify = false;
+        let p = GlassPanel::new(&self.comp, parent, base).ok()?;
+        let _ = p.set_tier(Tier::Solid);
+        let _ = p.set_fringe(false);
         let _ = p.set_rect(r.0, r.1, r.2, r.3);
         let _ = p.set_radius(radius);
         Some(p)
@@ -574,11 +580,14 @@ impl Cc {
         // A dedicated frosted backdrop behind the controls; independent of Deck transparency.
         let mut backdrop = GlassParams::dark((pw + 2.0 * m, ph + 2.0 * m), 26.0 * dpi);
         backdrop.blur_sigma = 32.0;
-        backdrop.tint = Color { A: 115, R: 20, G: 22, B: 30 };
+        backdrop.tint = Color { A: 182, R: 22, G: 24, B: 28 };
         backdrop.solid = Color { A: 250, R: 28, G: 30, B: 38 };
-        backdrop.highlight = 0.22;
+        backdrop.highlight = 0.0;
+        backdrop.rim = Color { A: 0, R: 255, G: 255, B: 255 };
+        backdrop.liquify = false;
         let _ = popup.panel.set_params(backdrop);
         let _ = popup.panel.set_radius(26.0 * dpi);
+        let _ = popup.panel.set_fringe(false);
         let conditions = nacre_platform::sys::conditions();
         let tier = if !conditions.transparency || conditions.battery_saver || conditions.remote_session { Tier::Solid } else { Tier::Full };
         let _ = popup.panel.set_tier(tier);
@@ -674,7 +683,10 @@ impl Cc {
             }
         }
         let (mic, cam) = (inuse.iter().any(|u| !u.camera), inuse.iter().any(|u| u.camera));
-        let label = apps.iter().take(2).copied().collect::<Vec<_>>().join(", ");
+        let app_names = apps.iter().take(2).copied().collect::<Vec<_>>().join(", ");
+        let kind = match (mic, cam) { (true, true) => "Mic + Cam", (true, false) => "Mic", _ => "Cam" };
+        let more = if apps.len() > 2 { format!(" +{}", apps.len() - 2) } else { String::new() };
+        let label = format!("{kind} · {app_names}{more}");
         let style = Style { px: (12.5 * dpi) as i32, weight: 600 };
         let (lw, _) = measure(&label, &style);
         let ch = 28.0 * dpi;

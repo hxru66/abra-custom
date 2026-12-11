@@ -1,8 +1,8 @@
 use crate::notch::json;
 
-pub const REPO: &str = "abdeealfarizi/abra";
-pub const API: &str = "https://api.github.com/repos/abdeealfarizi/abra/releases/latest";
-pub const RELEASES: &str = "https://github.com/abdeealfarizi/abra/releases/latest";
+pub const REPO: &str = "hxru66/abra-custom";
+pub const API: &str = "https://api.github.com/repos/hxru66/abra-custom/releases/latest";
+pub const RELEASES: &str = "https://github.com/hxru66/abra-custom/releases";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {

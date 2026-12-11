@@ -5,8 +5,10 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("ABRA");
-    migrate_legacy(&base.join("Nacre"), &dir);
+    let dir = base.join("ABRA-Custom");
+    let previous = base.join("ABRA");
+    let old = if previous.exists() { previous } else { base.join("Nacre") };
+    migrate_legacy(&old, &dir);
     dir
 }
 
@@ -17,7 +19,7 @@ fn migrate_legacy(old: &std::path::Path, new: &std::path::Path) {
             return;
         }
         let _ = std::fs::create_dir_all(new);
-        for f in ["pins.txt", "settings.cfg"] {
+        for f in ["pins.txt", "settings.cfg", "recents.txt"] {
             let _ = std::fs::copy(old.join(f), new.join(f));
         }
     });

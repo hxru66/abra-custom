@@ -79,6 +79,7 @@ const CMD_TRASH_OPEN: usize = 9;
 const CMD_TRASH_EMPTY: usize = 10;
 const CMD_STACK_FOLDER: usize = 11;
 const CMD_FORGET: usize = 12;
+const CMD_RESTART: usize = 13;
 const CMD_STACK: usize = 100;
 const RECENTS_KEEP: usize = 8;
 const RECENTS_SHOW: usize = 3;
@@ -999,6 +1000,7 @@ impl Dock {
     fn hide_popups(&mut self) {
         kill(self.hwnd, TIMER_TIP);
         kill(self.hwnd, TIMER_PREVIEW);
+        kill(self.hwnd, TIMER_PCLOSE);
         if let Some(t) = &self.tooltip {
             t.hide();
         }
@@ -1106,8 +1108,9 @@ impl Dock {
             }
             kill(self.hwnd, TIMER_TIP);
             kill(self.hwnd, TIMER_PREVIEW);
+            let preview_up = self.preview.as_ref().is_some_and(|p| p.is_visible());
+            self.hide_popups();
             if slot.is_some() {
-                let preview_up = self.preview.as_ref().is_some_and(|p| p.is_visible());
                 if preview_up {
                     self.show_preview();
                     if !self.preview.as_ref().is_some_and(|p| p.is_visible()) {
@@ -1118,6 +1121,9 @@ impl Dock {
                     timer(self.hwnd, TIMER_PREVIEW, 450);
                 }
             }
+        }
+        if slot.is_none() && self.preview.as_ref().is_some_and(|p| p.is_visible()) {
+            self.hide_popups();
         }
         if self.cursor.is_some_and(|c| (c - x).abs() < 0.5) || (!self.exprs_ok && self.last_apply.elapsed() < Duration::from_millis(10)) {
             return;
@@ -1376,6 +1382,7 @@ impl Dock {
             items.push(menu::Item::action(CMD_ADD, crate::prefs::tr("Tambah app ke Deck…"), true));
             items.push(menu::Item::action(CMD_SETTINGS, crate::prefs::tr("Pengaturan ABRA…"), true));
             items.push(menu::Item::separator());
+            items.push(menu::Item::action(CMD_RESTART, crate::prefs::tr("Buka ulang"), true));
             items.push(menu::Item::action(CMD_QUIT, crate::prefs::tr("Keluar dari ABRA"), true));
         }
         while items.last().is_some_and(|i| i.separator) {
@@ -1682,6 +1689,7 @@ impl Dock {
                     self.reload_icon(&it.path);
                 }
             }
+            CMD_RESTART => crate::mainwin::relaunch(),
             CMD_QUIT => unsafe {
                 let _ = PostMessageW(Some(self.main_hwnd), WM_COMMAND, WPARAM(crate::mainwin::ID_QUIT), LPARAM(0));
             },
@@ -1709,10 +1717,10 @@ impl Dock {
                 self.update_visibility();
             }
             TIMER_PCLOSE => {
-                if !self.preview_hover && !self.tracking {
-                    if let Some(p) = self.preview.as_mut() {
-                        p.hide();
-                    }
+                let over_preview = self.preview.as_ref().is_some_and(|p| p.contains_cursor());
+                self.preview_hover = over_preview;
+                if !over_preview && (!self.tracking || self.hover.is_none()) {
+                    self.hide_popups();
                 }
                 self.update_visibility();
             }

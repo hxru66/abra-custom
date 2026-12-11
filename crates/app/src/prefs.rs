@@ -24,7 +24,8 @@ pub fn launch_font() -> nacre_core::theme::FontChoice {
 }
 
 pub fn init() {
-    let s = std::fs::read_to_string(file()).map(|t| Settings::parse(&t)).unwrap_or_default();
+    let mut s = std::fs::read_to_string(file()).map(|t| Settings::parse(&t)).unwrap_or_default();
+    s.update_check = false;
     let _ = LAUNCH_FONT.set(s.font);
     log::line("prefs", &format!("dimuat: {s:?}"));
     *CUR.lock().unwrap() = Some(s);

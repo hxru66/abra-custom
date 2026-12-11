@@ -46,7 +46,15 @@ pub fn display_name(key: &str, packaged: bool) -> String {
         return family.rsplit('.').next().unwrap_or(family).to_string();
     }
     let file = key.rsplit(['#', '\\', '/']).next().unwrap_or(key);
-    file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file).to_string()
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    match stem.to_ascii_lowercase().as_str() {
+        "robloxplayerbeta" => return "Roblox".to_string(),
+        "chrome" => return "Google Chrome".to_string(),
+        "msedge" => return "Microsoft Edge".to_string(),
+        "discord" => return "Discord".to_string(),
+        _ => {}
+    }
+    stem.to_string()
 }
 
 fn in_use(path: &str) -> bool {
@@ -84,5 +92,6 @@ mod tests {
     fn names_from_registry_keys() {
         assert_eq!(display_name("Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe", true), "WindowsSoundRecorder");
         assert_eq!(display_name("C:#Program Files#Zoom#bin#Zoom.exe", false), "Zoom");
+        assert_eq!(display_name("RobloxPlayerBeta.exe", false), "Roblox");
     }
 }

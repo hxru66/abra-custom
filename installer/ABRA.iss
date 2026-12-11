@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.6.1"
+  #define AppVersion "0.6.1-custom.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
@@ -95,7 +95,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    if MsgBox('Also delete your ABRA settings (%APPDATA%\ABRA)?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-      DelTree(ExpandConstant('{userappdata}\ABRA'), True, True, True);
+    if MsgBox('Also delete your ABRA settings (%APPDATA%\ABRA-Custom)?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(ExpandConstant('{userappdata}\ABRA-Custom'), True, True, True);
   end;
 end;

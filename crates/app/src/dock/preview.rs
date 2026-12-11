@@ -84,6 +84,14 @@ impl Preview {
         self.popup.is_visible()
     }
 
+    pub fn contains_cursor(&self) -> bool {
+        if !self.is_visible() { return false; }
+        let mut point = windows::Win32::Foundation::POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() { return false; }
+        let (x, y, w, h) = self.popup.rect;
+        point.x >= x && point.x < x + w && point.y >= y && point.y < y + h
+    }
+
     pub fn show(
         &mut self,
         comp: &Compositor,
@@ -178,6 +186,7 @@ impl Preview {
     }
 
     pub fn hide(&mut self) {
+        INSIDE.store(false, Ordering::Relaxed);
         if self.popup.is_visible() || !self.cells.is_empty() {
             self.clear();
             self.popup.hide();

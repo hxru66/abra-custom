@@ -1217,6 +1217,7 @@ impl Bar {
                     Item::separator(),
                     a(810, &prefs::tr("Pengaturan ABRA…")),
                     a(811, &prefs::tr("Pengaturan Sistem…")),
+                    a(812, if prefs::get().takeover { "Show Windows taskbar / tray" } else { "Hide Windows taskbar" }),
                 ]
             }
             LOGO => vec![
@@ -1226,6 +1227,7 @@ impl Bar {
                 a(102, &prefs::tr("Toko Microsoft…")),
                 Item::separator(),
                 a(103, &prefs::tr("Pengaturan ABRA…")),
+                a(812, if prefs::get().takeover { "Show Windows taskbar / tray" } else { "Hide Windows taskbar" }),
                 a(105, &prefs::tr("Apps")).with_accel("Ctrl+Shift+Space"),
                 a(106, &prefs::tr("Overview")).with_accel("Ctrl+↑"),
                 a(104, &prefs::tr("Paksa Keluar…")),
@@ -1353,6 +1355,7 @@ impl Bar {
             809 => crate::launchpad::toggle(),
             810 => crate::settings_win::open(&self.comp),
             811 => launch::open("ms-settings:"),
+            812 => prefs::update(|st| st.takeover = !st.takeover),
             200 => self.about_app(),
             201 => self.hide_app(false),
             202 => self.hide_app(true),

@@ -924,8 +924,8 @@ impl Win {
                             Phase::Failed(e) => format!("{} \u{00B7} {e}", prefs::tr("Coba lagi")),
                         };
                         vec![
-                            RowDef::Pick(ver, button, Action::UpdateAct),
-                            RowDef::Toggle(prefs::tr("Periksa pembaruan otomatis"), s.update_check, Action::UpdateCheck),
+                            RowDef::Pick(ver, "GitHub Actions".to_string(), Action::UpdateNotes),
+                            // Automatic updates are disabled until custom releases are published.
                             RowDef::Pick(prefs::tr("Catatan rilis"), prefs::tr("Buka").to_string(), Action::UpdateNotes),
                             RowDef::Pick(prefs::tr("Dibuat oleh kreativa.dev"), prefs::tr("Belikan aku kopi").to_string(), Action::Donate),
                         ]

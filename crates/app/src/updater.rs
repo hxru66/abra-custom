@@ -171,6 +171,6 @@ fn fetch_and_verify(r: &Release) -> Result<std::path::PathBuf, String> {
 pub fn open_release_notes() {
     match phase() {
         Phase::Available(r) => nacre_platform::launch::open(&r.page),
-        _ => nacre_platform::launch::open(update::RELEASES),
+        _ => nacre_platform::launch::open("https://github.com/hxru66/abra-custom/actions"),
     }
 }
