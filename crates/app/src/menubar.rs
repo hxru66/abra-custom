@@ -1476,8 +1476,15 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_bar(|b| {
                 if let Some(id) = b.id_at(x) {
                     b.press_feedback();
-                    b.click(id);
+                    if id != TRAY { b.click(id); }
                 }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, _) = xy(lp);
+            with_bar(|b| {
+                if b.id_at(x) == Some(TRAY) { b.click(TRAY); }
             });
             LRESULT(0)
         }

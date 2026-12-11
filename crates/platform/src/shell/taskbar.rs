@@ -357,13 +357,21 @@ fn renew_tray_reveal() {
     *lock(&TRAY_REVEAL) = Some(Instant::now() + Duration::from_secs(6));
 }
 
+fn renew_tray_reveal_if_needed() {
+    if is_hidden() && tray_reveal_active() { renew_tray_reveal(); }
+}
+
 fn finish_tray_reveal() {
     // Keep the crash-recovery marker and original appbar state unchanged.
     // If takeover was turned off in the meantime, do not hide Explorer.
     let active = lock(&ACTIVE);
     let had = lock(&TRAY_REVEAL).take().is_some();
     if had && active.is_some() && is_hidden() {
-        if let Some(h) = primary() { park(h); }
+        if let Some(h) = primary() {
+            abm_set_state(h, ABS_AUTOHIDE);
+            park(h);
+        }
+        crate::log::line("tray", "temporary taskbar reveal restored");
     }
 }
 
@@ -382,16 +390,32 @@ fn temporarily_reveal_primary() -> bool {
     let Some(h) = primary() else { return false };
     let Some(r) = a.marker.primary.filter(|r| r.is_placed()) else { return false };
     renew_tray_reveal();
+    // Re-enable the taskbar layout during UIA discovery. A merely visible
+    // taskbar with auto-hide still enabled can leave its XAML controls stale.
+    abm_set_state(h, ABS_ALWAYSONTOP);
     unsafe {
         let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
+    crate::log::line("tray", "primary taskbar temporarily restored");
     true
 }
 
 fn overflow_window() -> Option<HWND> {
     unsafe extern "system" fn visit(h: HWND, lp: LPARAM) -> BOOL {
         if !IsWindowVisible(h).as_bool() { return BOOL(1); }
+        let mut cloaked = 0u32;
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut std::ffi::c_void, 4).is_ok() && cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        let mut shell_pid = 0u32;
+        if let Some(p) = primary() {
+            GetWindowThreadProcessId(p, Some(&mut shell_pid));
+        }
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if shell_pid == 0 || pid != shell_pid { return BOOL(1); }
         let c = class_of(h);
         if matches!(c.as_str(), "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland") {
             if let Some(r) = rect_of(h) {
@@ -439,7 +463,10 @@ unsafe fn invoke_chevron(ui: &IUIAutomation, taskbar: HWND) -> bool {
         let name = e.CurrentName().map(|v| v.to_string()).unwrap_or_default();
         if chevron_label(&id, &name) || (id == "SystemTrayIcon" && has_chevron_glyph(&walk, &e, 3)) {
             if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-                if p.Invoke().is_ok() { return true; }
+                if p.Invoke().is_ok() {
+                    crate::log::line("tray", &format!("invoked chevron: id={id}, name={name}"));
+                    return true;
+                }
             }
         }
         let mut child = walk.GetFirstChildElement(&e).ok();
@@ -481,20 +508,37 @@ impl Drop for TraySession {
 }
 
 fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
-    let Some(taskbar) = primary() else { return false };
+    // Do not invoke controls while Explorer is parked or before the Rail
+    // mouse click has finished: a late click may dismiss the new flyout.
+    std::thread::sleep(Duration::from_millis(120));
+    if TRAY_CANCEL.load(Ordering::Relaxed) { return false; }
     let mut flyout = overflow_window();
     if flyout.is_none() {
+        if is_hidden() {
+            if !temporarily_reveal_primary() { return false; }
+            std::thread::sleep(Duration::from_millis(400));
+        }
         unsafe {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             if !initialized { return false; }
-            let ui: windows_core::Result<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
-            if let Ok(ui) = ui {
-                if invoke_chevron(&ui, taskbar) { flyout = wait_overflow(850); }
-                // Hidden/parked taskbars may expose no UIA descendants.
-                if flyout.is_none() && !TRAY_CANCEL.load(Ordering::Relaxed) && is_hidden() && temporarily_reveal_primary() {
-                    std::thread::sleep(Duration::from_millis(180));
-                    if invoke_chevron(&ui, taskbar) { flyout = wait_overflow(1200); }
+            // Reacquire Explorer and UIA each attempt. Retry discovery only;
+            // once Invoke succeeds it may asynchronously open OR toggle the
+            // flyout, so do not immediately invoke again.
+            for attempt in 0..3 {
+                if TRAY_CANCEL.load(Ordering::Relaxed) { break; }
+                if is_hidden() && !temporarily_reveal_primary() { break; }
+                let Some(taskbar) = primary() else { break };
+                let ui: windows_core::Result<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+                let invoked = ui.as_ref().ok().is_some_and(|ui| invoke_chevron(ui, taskbar));
+                drop(ui);
+                crate::log::line("tray", &format!("open attempt {} invoked={invoked}", attempt + 1));
+                if invoked {
+                    renew_tray_reveal_if_needed();
+                    flyout = wait_overflow(3000);
+                    break;
                 }
+                flyout = wait_overflow(300);
+                if flyout.is_some() { break; }
             }
             CoUninitialize();
         }
@@ -508,10 +552,14 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
     // The native UI remains responsible for icons and left/right click behavior.
     // Restore hidden taskbar as soon as the flyout is dismissed. The temporary
     // reveal lease is renewed only while the actual flyout remains open.
-    while overflow_window().is_some() && !TRAY_CANCEL.load(Ordering::Relaxed) {
-        if tray_reveal_active() && is_hidden() { renew_tray_reveal(); }
+    let mut absent = 0;
+    while !TRAY_CANCEL.load(Ordering::Relaxed) {
+        if overflow_window().is_some() { absent = 0; } else { absent += 1; }
+        if absent >= 3 { break; }
+        renew_tray_reveal_if_needed();
         std::thread::sleep(Duration::from_millis(100));
     }
+    crate::log::line("tray", "native flyout session closed");
     true
 }
 
@@ -527,7 +575,7 @@ pub fn open_tray(area: nacre_core::display::Area, x: i32, top: i32) {
         let canceled = TRAY_CANCEL.load(Ordering::Relaxed);
         drop(session);
         if !ok && !canceled {
-            crate::log::line("tray", "native overflow unavailable; use Windows taskbar fallback");
+            crate::log::line("tray", "native overflow unavailable after restoring taskbar and rediscovering UIA");
             unsafe {
                 let _ = MessageBoxW(None, w!("Windows could not open the hidden-icons menu. Enable Hidden icon menu in Windows taskbar settings, or use Show Windows taskbar / tray in ABRA."), w!("ABRA - System Tray"), MB_OK | MB_ICONINFORMATION);
             }
