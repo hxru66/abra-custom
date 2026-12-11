@@ -327,6 +327,7 @@ impl Dock {
             let mut panel = GlassPanel::new(&host.compositor, &stage, crate::prefs::glass((10.0, 10.0), 22.0 * dpi * crate::prefs::round(crate::prefs::Role::Dock), crate::prefs::Role::Dock))?;
             let tier = opts.glass.unwrap_or_else(|| auto_tier(&sys::conditions()));
             panel.set_tier(tier)?;
+            panel.set_visible(!crate::prefs::get().dock_transparent)?;
             let content = host.compositor.CreateContainerVisual()?;
             stage.Children()?.InsertAtTop(&content)?;
 
@@ -964,6 +965,7 @@ impl Dock {
         let (themed, dark) = (crate::prefs::look(crate::prefs::Role::Dock), crate::prefs::look(crate::prefs::Role::Dark));
         let base = GlassParams::dark((10.0, 10.0), 22.0 * self.dpi);
         let _ = self.panel.set_params(crate::prefs::apply(base, &themed));
+        let _ = self.panel.set_visible(!s.dock_transparent);
         let _ = self.panel.set_radius(22.0 * self.dpi * crate::prefs::round(crate::prefs::Role::Dock));
         let pd = crate::prefs::apply(base, &dark);
         if let Some(t) = self.tooltip.as_mut() {

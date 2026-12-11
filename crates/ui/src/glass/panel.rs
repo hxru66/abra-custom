@@ -157,6 +157,15 @@ impl GlassPanel {
         Ok(panel)
     }
 
+    /// Show or hide only the panel's background layers, not sibling content.
+    pub fn set_visible(&self, visible: bool) -> Result<()> {
+        self.glass.SetIsVisible(visible)?;
+        self.tint.SetIsVisible(visible)?;
+        self.spec.SetIsVisible(visible)?;
+        self.rim.SetIsVisible(visible)?;
+        Ok(())
+    }
+
     pub fn tier(&self) -> Tier {
         self.tier.get()
     }
