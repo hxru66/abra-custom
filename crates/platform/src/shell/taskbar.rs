@@ -303,7 +303,12 @@ unsafe extern "system" fn enforcer(
         return;
     }
     let c = class_of(hwnd);
-    if c == PRIMARY_CLASS && tray_reveal_active() { return; }
+    if c == PRIMARY_CLASS && tray_reveal_active() {
+        // Explorer may try to snap its taskbar back to a monitor edge.
+        // Keep the layout alive but never deliberately show it on screen.
+        keep_primary_offscreen(hwnd);
+        return;
+    }
     if (c == PRIMARY_CLASS || c == SECONDARY_CLASS) && !is_parked(hwnd) {
         park(hwnd);
     }
@@ -378,26 +383,43 @@ fn finish_tray_reveal() {
 pub fn tray_tick() {
     if lock(&TRAY_REVEAL).as_ref().is_some_and(|t| *t <= Instant::now()) {
         finish_tray_reveal();
+    } else if is_hidden() && tray_reveal_active() {
+        if let Some(h) = primary() { keep_primary_offscreen(h); }
     }
 }
 
 pub fn tray_busy() -> bool { TRAY_BUSY.load(Ordering::Acquire) }
 
+// Derive the parked position from the entire virtual desktop, not just the
+// primary monitor. This also handles screens with negative coordinates.
+fn offscreen_x(desktop_left: i32, width: i32) -> i32 {
+    desktop_left.saturating_sub(width.max(1)).saturating_sub(64)
+}
+
+fn keep_primary_offscreen(h: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW};
+    let Some(r) = rect_of(h) else { return };
+    let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let x = offscreen_x(left, r.right - r.left);
+    if r.left == x && r.top == top && unsafe { IsWindowVisible(h).as_bool() } { return; }
+    unsafe {
+        // Move AND show in one operation: never show at the saved desktop position.
+        let _ = SetWindowPos(h, None, x, top, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
 fn temporarily_reveal_primary() -> bool {
     let active = lock(&ACTIVE);
     if !is_hidden() { return true; }
-    let Some(a) = active.as_ref() else { return false };
+    if active.is_none() { return false; }
     let Some(h) = primary() else { return false };
-    let Some(r) = a.marker.primary.filter(|r| r.is_placed()) else { return false };
     renew_tray_reveal();
-    // Re-enable the taskbar layout during UIA discovery. A merely visible
-    // taskbar with auto-hide still enabled can leave its XAML controls stale.
-    abm_set_state(h, ABS_ALWAYSONTOP);
-    unsafe {
-        let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-    }
-    crate::log::line("tray", "primary taskbar temporarily restored");
+    // No normal appbar state and no on-screen reveal. UIA Invoke does not
+    // require a physical click or an on-screen bounding rectangle.
+    keep_primary_offscreen(h);
+    crate::log::line("tray", "primary taskbar enabled offscreen");
     true
 }
 
@@ -494,7 +516,8 @@ fn anchor_overflow(h: HWND, area: nacre_core::display::Area, x: i32, top: i32) {
     let px = area.clamp_x(x - w / 2, w, 6);
     let py = area.clamp_y(top + 6, height, 6);
     unsafe {
-        let moved = SetWindowPos(h, None, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        use windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST;
+        let moved = SetWindowPos(h, Some(HWND_TOPMOST), px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         if moved.is_err() { crate::log::line("tray", "Explorer refused flyout positioning"); }
     }
 }
@@ -544,11 +567,14 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
         }
     }
     let Some(h) = flyout else { return false };
-    // First let Explorer finish its own open animation, then anchor the real popup.
-    std::thread::sleep(Duration::from_millis(120));
+    // Anchor immediately at the Rail, then correct Explorer's initial
+    // animation/layout resets. Stop moving it before normal interaction.
     anchor_overflow(h, area, x, top);
-    std::thread::sleep(Duration::from_millis(140));
-    anchor_overflow(h, area, x, top);
+    for delay in [40, 80, 140] {
+        std::thread::sleep(Duration::from_millis(delay));
+        if overflow_window() != Some(h) || TRAY_CANCEL.load(Ordering::Relaxed) { break; }
+        anchor_overflow(h, area, x, top);
+    }
     // The native UI remains responsible for icons and left/right click behavior.
     // Restore hidden taskbar as soon as the flyout is dismissed. The temporary
     // reveal lease is renewed only while the actual flyout remains open.
@@ -588,6 +614,12 @@ pub fn open_tray(area: nacre_core::display::Area, x: i32, top: i32) {
 #[cfg(test)]
 mod tray_bridge_tests {
     use super::*;
+    #[test]
+    fn parked_position_is_outside_virtual_desktop() {
+        assert!(offscreen_x(0, 1920) + 1920 < 0);
+        assert!(offscreen_x(-2560, 1920) + 1920 < -2560);
+    }
+
     #[test]
     fn recognizes_only_overflow_button_labels() {
         assert!(chevron_label("NotificationChevron", ""));
