@@ -1,7 +1,7 @@
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE, VK_LWIN, KEYEVENTF_EXTENDEDKEY,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -52,6 +52,23 @@ fn tap(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
     let seq = [key(Default::default()), key(KEYEVENTF_KEYUP)];
     unsafe {
         SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+// Route the Deck Start button through the same keyboard path as the
+// physical Windows key, allowing third-party Start menus to handle it.
+pub fn start_via_windows_key() {
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    let seq = [key(KEYEVENTF_EXTENDEDKEY), key(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
+    let sent = unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
+    if sent != seq.len() as u32 {
+        if sent == 1 {
+            let _ = unsafe { SendInput(&seq[1..], std::mem::size_of::<INPUT>() as i32) };
+        }
+        crate::log::line("launch", &format!("Windows key injection incomplete: {sent}/2"));
     }
 }
 

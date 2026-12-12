@@ -107,6 +107,7 @@ enum Action {
     Reveal(u8, nacre_core::settings::Reveal),
     DeckTrigger(nacre_core::settings::DeckTrigger),
     DeckSmartFilter,
+    DeckStartWinKey(bool),
     RestoreHidden(usize),
     CapLayout(nacre_core::notch::glance::Layout),
     CapDecor(nacre_core::notch::glance::Decor),
@@ -948,6 +949,7 @@ impl Win {
                             nacre_core::settings::DeckTrigger::ALL.iter().map(|t| (t.title(), Action::DeckTrigger(*t))).collect(),
                             nacre_core::settings::DeckTrigger::ALL.iter().position(|t| *t == s.deck_trigger).unwrap_or(1),
                         ),
+                        RowDef::Seg("Start Menu", vec![("Windows Default", Action::DeckStartWinKey(false)), ("Windows Key", Action::DeckStartWinKey(true))], if s.deck_start_win_key { 1 } else { 0 }),
                         RowDef::Seg(prefs::tr("Efek minimize"), vec![(prefs::tr("Funnel"), Action::MinEffect(0)), (prefs::tr("Skala"), Action::MinEffect(1))], s.min_effect as usize),
                         RowDef::Toggle(prefs::tr("Ikon seragam (squircle)"), s.dock_plates, Action::DockPlates),
                         RowDef::Toggle(prefs::tr("Tumpukan Unduhan"), s.downloads_stack, Action::DownloadsStack),
@@ -1872,6 +1874,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::Meeting) => prefs::update(|s| s.meeting_companion = !s.meeting_companion),
                 Some(Action::DeckTrigger(t)) => prefs::update(|s| s.deck_trigger = t),
                 Some(Action::DeckSmartFilter) => prefs::update(|s| s.deck_smart_filter = !s.deck_smart_filter),
+                Some(Action::DeckStartWinKey(on)) => prefs::update(|s| s.deck_start_win_key = on),
                 Some(Action::RestoreHidden(i)) => { crate::dock::restore_hidden_app(i); }
                 Some(Action::Reveal(part, r)) => prefs::update(|s| match part {
                     0 => s.dock_reveal = r,

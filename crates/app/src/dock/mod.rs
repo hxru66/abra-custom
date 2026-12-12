@@ -1219,6 +1219,14 @@ impl Dock {
         self.update_visibility();
     }
 
+    fn open_start_menu(&self, was_open_at_press: bool) {
+        if crate::prefs::get().deck_start_win_key {
+            launch::start_via_windows_key();
+        } else {
+            launch::toggle_start(was_open_at_press);
+        }
+    }
+
     fn on_down(&mut self, x: f32, y: f32) {
         self.start_open_at_press = launch::is_start_open();
         if let Some((slot, entry)) = self.entry_at(x) {
@@ -1333,7 +1341,7 @@ impl Dock {
         self.hide_popups();
         if same { self.update_visibility(); return; }
         match entry {
-            Entry::Start => launch::toggle_start(self.start_open_at_press),
+            Entry::Start => self.open_start_menu(self.start_open_at_press),
             Entry::Launchpad => crate::launchpad::toggle(),
             Entry::App(i) => {
                 let Some(it) = self.items.get(i).cloned() else { return };
@@ -1685,7 +1693,7 @@ impl Dock {
                     launch::open(&it.path);
                 } else if let Some(key) = info.special {
                     if key == START_KEY {
-                        launch::toggle_start(false);
+                        self.open_start_menu(false);
                     } else {
                         crate::launchpad::toggle();
                     }
