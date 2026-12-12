@@ -699,7 +699,7 @@ impl Dock {
             self.rebuild();
             if self.locked_preview.is_some() { self.show_preview(); }
         }
-        self.overlap = overlap::evaluate(tracker::external_foreground(), std::process::id(), self.card_screen_rect(), self.area);
+        self.overlap = overlap::evaluate_for_deck(tracker::external_foreground(), std::process::id(), self.card_screen_rect(), self.area, &wins);
         if self.overlap.fullscreen && crate::prefs::get().above_fullscreen {
             self.overlap = overlap::Overlap { overlapped: false, fullscreen: false };
         }
