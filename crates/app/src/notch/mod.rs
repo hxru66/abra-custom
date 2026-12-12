@@ -218,7 +218,7 @@ pub fn dismiss_pill(key: &str) {
 
 pub fn begin_task_entry() -> bool {
     let h = NOTCH_HWND.load(Ordering::Relaxed);
-    if h == 0 || !crate::prefs::get().notch_enabled {
+    if h == 0 || !crate::external_notch::native_enabled() {
         return false;
     }
     post(h, WM_TODO_EDIT);
@@ -513,7 +513,7 @@ impl Notch {
                 vis: opts.mode,
                 reserved: false,
                 island_shape: crate::prefs::get().notch_island,
-                off: !crate::prefs::get().notch_enabled,
+                off: !crate::external_notch::native_enabled(),
                 shown: true,
                 starting: true,
                 overlap: overlap::Overlap::default(),
@@ -756,7 +756,7 @@ impl Notch {
     }
 
     fn sync_download_watch(&mut self) {
-        let on = crate::prefs::get().notch_downloads;
+        let on = crate::prefs::get().notch_downloads && !self.off;
         if on && self.dl_watch.is_none() {
             let hw = self.hwnd.0 as isize;
             self.dl_watch = Some(nacre_platform::dlwatch::spawn(move || post(hw, WM_DOWNLOAD)));
@@ -2376,9 +2376,9 @@ impl Notch {
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
-        self.off = !s.notch_enabled;
+        self.off = !s.notch_enabled || s.external_notch;
         let rail_here = s.menubar && nacre_platform::monitors::target(s.rail_screen).area == notch_monitor().area;
-        let (vis, reserve) = (s.notch.mode(), s.notch.reserves() && s.notch_enabled && !rail_here);
+        let (vis, reserve) = (s.notch.mode(), s.notch.reserves() && !self.off && !rail_here);
         if vis != self.vis {
             self.vis = vis;
             if vis == Vis::Always {

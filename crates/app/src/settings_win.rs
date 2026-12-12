@@ -107,6 +107,12 @@ enum Action {
     Reveal(u8, nacre_core::settings::Reveal),
     DeckTrigger(nacre_core::settings::DeckTrigger),
     DeckSmartFilter,
+    NotchProvider(u8),
+    ExternalNotchPick,
+    ExternalNotchDetect,
+    ExternalNotchLaunch,
+    ExternalNotchAuto,
+    ExternalNotchHide,
     DeckStartWinKey(bool),
     RestoreHidden(usize),
     CapLayout(nacre_core::notch::glance::Layout),
@@ -198,6 +204,26 @@ enum Thumb {
 const ACCENT_KEEP: u8 = 254;
 
 const ACCENT_NAMES: [&str; 9] = ["Multiwarna", "Biru", "Ungu", "Merah Muda", "Merah", "Oranye", "Kuning", "Hijau", "Grafit"];
+
+fn notch_provider_rows() -> (Option<&'static str>, Vec<RowDef>) {
+    let s = prefs::get();
+    let selected = if s.external_notch { 1 } else if s.notch_enabled { 0 } else { 2 };
+    let mut rows = vec![RowDef::Seg("Notch Provider", vec![
+        ("ABRA", Action::NotchProvider(0)),
+        ("Layzee", Action::NotchProvider(1)),
+        ("Disabled", Action::NotchProvider(2)),
+    ], selected)];
+    if s.external_notch {
+        rows.extend([
+            RowDef::Pick("Layzee executable", crate::external_notch::display_path(), Action::ExternalNotchPick),
+            RowDef::Pick("Find running Layzee", "Detect".to_string(), Action::ExternalNotchDetect),
+            RowDef::Toggle("Launch with ABRA", s.external_notch_autostart, Action::ExternalNotchAuto),
+            RowDef::Toggle("Hide from Deck", s.external_notch_hide_deck, Action::ExternalNotchHide),
+            RowDef::Pick("Launch / check", crate::external_notch::status(), Action::ExternalNotchLaunch),
+        ]);
+    }
+    (Some("Notch Integration"), rows)
+}
 
 fn row_label(r: &RowDef) -> &'static str {
     match r {
@@ -811,6 +837,7 @@ impl Win {
     fn page(&self, page: u8) -> Vec<(Option<&'static str>, Vec<RowDef>)> {
         let mut groups = self.page_rows(page);
         let s = prefs::get();
+        if page == 2 && (s.external_notch || !s.notch_enabled) { return groups; }
         let (part, cur, at) = match page {
             1 => (0u8, s.deck_screen, 2),
             2 => (2, s.notch_screen, 3),
@@ -874,6 +901,7 @@ impl Win {
                 g.1.push(row);
             }
         }
+        if page == 2 { groups.insert(0, notch_provider_rows()); }
         groups
     }
 
@@ -891,6 +919,7 @@ impl Win {
             Behavior::Smart => 2,
         };
         match page {
+            2 if s.external_notch || !s.notch_enabled => vec![notch_provider_rows()],
             0 => vec![
                 (None, vec![RowDef::Seg(prefs::tr("Bahasa"), vec![("Indonesia", Action::Lang(Lang::Id)), ("English", Action::Lang(Lang::En)), ("Español", Action::Lang(Lang::Es))], match s.lang { Lang::Id => 0, Lang::En => 1, Lang::Es => 2 })]),
                 (
@@ -981,7 +1010,6 @@ impl Win {
             2 => vec![(
                 None,
                 vec![
-                    RowDef::Toggle(prefs::tr("Aktifkan Visor"), s.notch_enabled, Action::NotchOn),
                     RowDef::Seg(prefs::tr("Bentuk"), vec![(prefs::tr("Visor"), Action::NotchShape(false)), (prefs::tr("Capsule"), Action::NotchShape(true))], if s.notch_island { 1 } else { 0 }),
                     RowDef::Seg(prefs::tr("Perilaku"), behaviors(false), beh_idx(s.notch)),
                     RowDef::Slider(prefs::tr("Ukuran Visor"), s.notch_scale, 12),
@@ -1820,6 +1848,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::WidgetStyle(v)) => prefs::update(|s| s.widget_style = v),
                 Some(Action::BatteryPct(v)) => prefs::update(|s| s.battery_pct = v),
                 Some(Action::WidgetGallery) => crate::widgets::open_gallery(),
+                Some(Action::NotchProvider(mode)) => prefs::update(|s| {
+                    s.external_notch = mode == 1;
+                    s.notch_enabled = mode == 0;
+                }),
+                Some(Action::ExternalNotchAuto) => prefs::update(|s| s.external_notch_autostart = !s.external_notch_autostart),
+                Some(Action::ExternalNotchHide) => prefs::update(|s| s.external_notch_hide_deck = !s.external_notch_hide_deck),
+                Some(Action::ExternalNotchPick) => {
+                    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let picked = nacre_platform::pick::open_file("Select installed Layzee Notch executable", &[("Application", "*.exe")]);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if let Some(path) = picked { crate::external_notch::set_path(&path); }
+                }
+                Some(Action::ExternalNotchDetect) => { crate::external_notch::detect_running(); }
+                Some(Action::ExternalNotchLaunch) => { crate::external_notch::launch_now(); }
                 Some(Action::NotchShape(b)) => prefs::update(|s| s.notch_island = b),
                 Some(Action::MenuLogoReset) => {
                     crate::menulogo::reset();

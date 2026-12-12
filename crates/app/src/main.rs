@@ -8,6 +8,7 @@ mod prefs;
 mod settings_win;
 mod services;
 mod notch;
+mod external_notch;
 mod hotcorners;
 mod launchpad;
 mod menubar;
@@ -258,6 +259,7 @@ fn main() {
 
     mainwin::TAKEOVER_ALLOWED.store(!args.no_dock && !args.keep_taskbar, std::sync::atomic::Ordering::Relaxed);
     prefs::listen(main_hwnd);
+    if !args.no_island { external_notch::sync(); }
     if pref.autostart {
         mainwin::apply_autostart();
     }

@@ -166,6 +166,7 @@ pub struct Dock {
     recents: Vec<Pin>,
     hidden: Vec<Pin>,
     smart_filter: bool,
+    external_hidden: Option<String>,
     recents_path: PathBuf,
     stack_files: Vec<String>,
     items: Vec<Item>,
@@ -400,6 +401,7 @@ impl Dock {
                 recents,
                 hidden: hidden_apps(),
                 smart_filter: crate::prefs::get().deck_smart_filter,
+                external_hidden: crate::external_notch::hidden_key(),
                 recents_path,
                 stack_files: Vec::new(),
                 items: vec![],
@@ -686,10 +688,10 @@ impl Dock {
         tracker::prune(focus::is_alive);
         let mut items = merge(&self.pins, &wins, &tracker::recent, &mut self.seen);
         self.heal_pins(&mut items);
-        items.retain(|i| !hidden::contains(&self.hidden, &i.key));
+        items.retain(|i| !hidden::contains(&self.hidden, &i.key) && self.external_hidden.as_deref() != Some(i.key.as_str()));
         self.track_recents(&items);
         self.append_recents(&mut items);
-        items.retain(|i| !hidden::contains(&self.hidden, &i.key));
+        items.retain(|i| !hidden::contains(&self.hidden, &i.key) && self.external_hidden.as_deref() != Some(i.key.as_str()));
         let sig: Vec<_> = items.iter().map(|i| (i.key.clone(), i.pinned, i.hwnds.len(), i.path.clone())).collect();
         self.items = items;
         if sig != self.signature {
@@ -945,7 +947,9 @@ impl Dock {
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
         let hidden = hidden_apps();
-        if self.hidden != hidden || self.smart_filter != s.deck_smart_filter {
+        let external_hidden = crate::external_notch::hidden_key();
+        if self.hidden != hidden || self.smart_filter != s.deck_smart_filter || self.external_hidden != external_hidden {
+            self.external_hidden = external_hidden;
             self.hidden = hidden;
             self.smart_filter = s.deck_smart_filter;
             self.hide_popups();

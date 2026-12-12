@@ -257,6 +257,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     match msg {
         crate::prefs::WM_PREFS => {
+            crate::external_notch::sync();
             apply_autostart();
             if TAKEOVER_ALLOWED.load(Ordering::Relaxed) {
                 let p = crate::prefs::get();
