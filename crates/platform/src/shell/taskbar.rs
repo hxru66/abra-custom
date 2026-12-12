@@ -347,6 +347,8 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONINFORMA
 
 static TRAY_BUSY: AtomicBool = AtomicBool::new(false);
 static TRAY_CANCEL: AtomicBool = AtomicBool::new(false);
+// If Explorer rejects concealment, keep the known working bridge for this session.
+static TRAY_CONCEAL_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TRAY_REVEAL: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn tray_reveal_active() -> bool {
@@ -507,20 +509,16 @@ impl Drop for TraySession {
     }
 }
 
-fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
-    // Do not invoke controls while Explorer is parked or before the Rail
-    // mouse click has finished: a late click may dismiss the new flyout.
-    std::thread::sleep(Duration::from_millis(120));
-    if TRAY_CANCEL.load(Ordering::Relaxed) { return false; }
+fn discover_overflow() -> Option<HWND> {
     let mut flyout = overflow_window();
     if flyout.is_none() {
         if is_hidden() {
-            if !temporarily_reveal_primary() { return false; }
+            if !temporarily_reveal_primary() { return None; }
             std::thread::sleep(Duration::from_millis(400));
         }
         unsafe {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            if !initialized { return false; }
+            if !initialized { return None; }
             // Reacquire Explorer and UIA each attempt. Retry discovery only;
             // once Invoke succeeds it may asynchronously open OR toggle the
             // flyout, so do not immediately invoke again.
@@ -543,12 +541,62 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
             CoUninitialize();
         }
     }
-    let Some(h) = flyout else { return false };
-    // First let Explorer finish its own open animation, then anchor the real popup.
+    flyout
+}
+
+fn settle_overflow(h: HWND, area: nacre_core::display::Area, x: i32, top: i32) {
     std::thread::sleep(Duration::from_millis(120));
     anchor_overflow(h, area, x, top);
     std::thread::sleep(Duration::from_millis(140));
     anchor_overflow(h, area, x, top);
+}
+
+// Hide only the visible taskbar after the native overflow exists. Leave the
+// appbar layout and its on-screen coordinates untouched until session cleanup.
+// Retain the reveal lease so the enforcer does not park or relocate Explorer.
+fn conceal_primary_after_open() -> bool {
+    let active = lock(&ACTIVE);
+    if active.is_none() || !is_hidden() || !tray_reveal_active() { return false; }
+    let Some(h) = primary() else { return false; };
+    renew_tray_reveal();
+    unsafe { let _ = ShowWindow(h, SW_HIDE); }
+    true
+}
+
+fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
+    // Let the Rail click finish before opening the native flyout.
+    std::thread::sleep(Duration::from_millis(120));
+    if TRAY_CANCEL.load(Ordering::Relaxed) { return false; }
+    let Some(h) = discover_overflow() else { return false; };
+    settle_overflow(h, area, x, top);
+    if TRAY_CANCEL.load(Ordering::Relaxed) || overflow_window().is_none() { return true; }
+
+    if is_hidden() && !TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire)
+        && conceal_primary_after_open()
+    {
+        // Explorer may close the overflow when its taskbar is hidden.
+        // Check the actual visible popup, not the old HWND alone.
+        std::thread::sleep(Duration::from_millis(250));
+        if TRAY_CANCEL.load(Ordering::Relaxed) { return true; }
+        if let Some(current) = overflow_window() {
+            anchor_overflow(current, area, x, top);
+            if primary().is_some_and(|p| unsafe { IsWindowVisible(p).as_bool() }) {
+                TRAY_CONCEAL_UNSUPPORTED.store(true, Ordering::Release);
+                crate::log::line("tray", "Explorer reshown taskbar; keeping native fallback");
+            } else {
+                crate::log::line("tray", "native overflow retained with taskbar hidden");
+            }
+        } else {
+            // Retry with the original working method just once. Do not
+            // repeatedly hide/show Explorer or toggle an existing flyout.
+            TRAY_CONCEAL_UNSUPPORTED.store(true, Ordering::Release);
+            crate::log::line("tray", "overflow dismissed during concealment; restoring native fallback");
+            if is_hidden() && !temporarily_reveal_primary() { return false; }
+            let Some(restored) = discover_overflow() else { return false; };
+            settle_overflow(restored, area, x, top);
+        }
+    }
+
     // The native UI remains responsible for icons and left/right click behavior.
     // Restore hidden taskbar as soon as the flyout is dismissed. The temporary
     // reveal lease is renewed only while the actual flyout remains open.
