@@ -153,6 +153,7 @@ enum Action {
     AboveFull,
     ClipHistory,
     MacKeys,
+    VolumePopup,
     Accent(u8),
     IconVariant(u8),
     MinEffect(u8),
@@ -935,6 +936,7 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Sembunyikan ikon desktop saat ABRA berjalan"), s.hide_desktop_icons, Action::HideIcons),
                         RowDef::Toggle(prefs::tr("Selalu di atas jendela layar penuh"), s.above_fullscreen, Action::AboveFull),
                         RowDef::Toggle(prefs::tr("Pintasan cepat (Alt+` ganti jendela app)"), s.mac_shortcuts, Action::MacKeys),
+                        RowDef::Toggle("Volume Popup", s.volume_popup, Action::VolumePopup),
                     ],
                 ),
                 (
@@ -1970,6 +1972,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::StageRight(r)) => prefs::update(|s| s.stage_right = r),
                 Some(Action::StageIcons(m)) => prefs::update(|s| s.stage_icons = m),
                 Some(Action::MacKeys) => prefs::update(|s| s.mac_shortcuts = !s.mac_shortcuts),
+                Some(Action::VolumePopup) => prefs::update(|s| s.volume_popup = !s.volume_popup),
                 Some(Action::Accent(ACCENT_KEEP)) => {}
                 Some(Action::Accent(i)) => prefs::update(|s| {
                     s.accent = i;

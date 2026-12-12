@@ -393,6 +393,9 @@ impl Hud {
     }
 
     fn show(&mut self, i: usize) {
+        if self.bars[i].kind == Kind::Volume && !crate::prefs::get().volume_popup {
+            return;
+        }
         if !ENABLED.load(Ordering::Relaxed) || Self::value_of(self.bars[i].kind).is_none() {
             return;
         }
@@ -466,6 +469,12 @@ impl Hud {
                 if ENABLED.load(Ordering::Relaxed) {
                     osd::hide_native();
                 }
+                // Keep keyboard volume handling and native OSD suppression.
+                // Only disable the redundant ABRA visual; leave audio services
+                // and the Quick Panel's own volume updates unchanged.
+                if m == WM_VOLUME && !crate::prefs::get().volume_popup {
+                    return;
+                }
                 self.update_values(true);
                 if crate::controlcenter::is_open() {
                     if crate::controlcenter::adjusting() {
@@ -478,7 +487,7 @@ impl Hud {
             HUD_MOUSE => {
                 let (i, kind) = (w.0 >> 8, w.0 & 0xFF);
                 let y = l.0 as f32;
-                if i >= self.bars.len() {
+                if i >= self.bars.len() || (i == 0 && !crate::prefs::get().volume_popup) {
                     return;
                 }
                 match kind {
@@ -557,6 +566,23 @@ impl Hud {
             }
             WM_DISPLAYCHANGE => {}
             crate::prefs::WM_PREFS => {
+                if !crate::prefs::get().volume_popup {
+                    if self.dragging == Some(0) {
+                        self.dragging = None;
+                        unsafe { let _ = ReleaseCapture(); }
+                    }
+                    let b = &mut self.bars[0];
+                    b.shown = false;
+                    b.over = false;
+                    b.edge = false;
+                    b.time = Timeline::default();
+                    b.popup.hide();
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_HIDE0);
+                        let _ = KillTimer(Some(self.hwnd), T_FIN0);
+                        let _ = KillTimer(Some(self.hwnd), T_DWELL0);
+                    }
+                }
                 let p = crate::prefs::glass((10.0, 10.0), 22.0 * self.dpi, crate::prefs::Role::Dark);
                 for b in self.bars.iter_mut() {
                     let _ = b.popup.panel.set_params(p);
