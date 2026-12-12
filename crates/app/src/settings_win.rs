@@ -111,6 +111,8 @@ enum Action {
     ExternalNotchPick,
     ExternalNotchDetect,
     ExternalNotchLaunch,
+    ExternalNotchStop,
+    ExternalNotchForceStop,
     ExternalNotchAuto,
     ExternalNotchHide,
     DeckStartWinKey(bool),
@@ -221,6 +223,9 @@ fn notch_provider_rows() -> (Option<&'static str>, Vec<RowDef>) {
             RowDef::Toggle("Hide from Deck", s.external_notch_hide_deck, Action::ExternalNotchHide),
             RowDef::Pick("Launch / check", crate::external_notch::status(), Action::ExternalNotchLaunch),
         ]);
+    } else if crate::external_notch::configured() {
+        rows.push(RowDef::Pick("Stop Layzee", crate::external_notch::status(), Action::ExternalNotchStop));
+        rows.push(RowDef::Pick("Force stop Layzee (if needed)", "Force stop".to_string(), Action::ExternalNotchForceStop));
     }
     (Some("Notch Integration"), rows)
 }
@@ -1848,10 +1853,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::WidgetStyle(v)) => prefs::update(|s| s.widget_style = v),
                 Some(Action::BatteryPct(v)) => prefs::update(|s| s.battery_pct = v),
                 Some(Action::WidgetGallery) => crate::widgets::open_gallery(),
-                Some(Action::NotchProvider(mode)) => prefs::update(|s| {
-                    s.external_notch = mode == 1;
-                    s.notch_enabled = mode == 0;
-                }),
+                Some(Action::NotchProvider(mode)) => crate::external_notch::select_provider(mode),
+                Some(Action::ExternalNotchStop) => crate::external_notch::request_close(),
+                Some(Action::ExternalNotchForceStop) => crate::external_notch::force_stop(),
                 Some(Action::ExternalNotchAuto) => prefs::update(|s| s.external_notch_autostart = !s.external_notch_autostart),
                 Some(Action::ExternalNotchHide) => prefs::update(|s| s.external_notch_hide_deck = !s.external_notch_hide_deck),
                 Some(Action::ExternalNotchPick) => {

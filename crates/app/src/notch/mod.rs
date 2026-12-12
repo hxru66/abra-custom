@@ -2376,7 +2376,7 @@ impl Notch {
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
-        self.off = !s.notch_enabled || s.external_notch;
+        self.off = !crate::external_notch::native_enabled();
         let rail_here = s.menubar && nacre_platform::monitors::target(s.rail_screen).area == notch_monitor().area;
         let (vis, reserve) = (s.notch.mode(), s.notch.reserves() && !self.off && !rail_here);
         if vis != self.vis {
