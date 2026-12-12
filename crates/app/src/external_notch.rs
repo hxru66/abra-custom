@@ -1,4 +1,4 @@
-//! External provider: explicit provider switches request graceful close; force stop is opt-in.
+//! External provider: graceful close on switch away, controlled restart on explicit reactivation.
 use nacre_core::dock::items::key_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +18,8 @@ struct State {
     last: Option<(bool, bool, Option<String>)>,
     status: String,
     closing: Option<(String, Instant)>,
+    closed_path: Option<String>,
+    restarting: Option<(String, Instant, bool)>,
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn config_path() -> PathBuf { crate::paths::config_dir().join("external_notch_path.txt") }
@@ -133,7 +135,11 @@ pub fn request_close() {
     if let Some(p) = path() {
         match matching_pids(&p) {
             Some(pids) if !pids.is_empty() => {
-                state().lock().unwrap().closing = Some((p.clone(), Instant::now()));
+                {
+                    let mut g = state().lock().unwrap();
+                    g.closing = Some((p.clone(), Instant::now()));
+                    g.closed_path = Some(p.clone());
+                }
                 visible_windows(&p, &pids, true);
                 set_status("Closing...");
             }
@@ -152,6 +158,43 @@ pub fn request_close() {
 // Timer-driven, no UI-thread sleep. Keep the native notch hidden while
 // Layzee still has a visible window, including when normal close is ignored.
 pub fn tick() {
+    let restarting = state().lock().unwrap().restarting.clone();
+    if let Some((p, start, forced)) = restarting {
+        if !crate::prefs::get().external_notch || !path().is_some_and(|now| same_exe(&now, &p)) {
+            state().lock().unwrap().restarting = None;
+            return;
+        }
+        let elapsed = start.elapsed();
+        let Some(pids) = matching_pids(&p) else {
+            if elapsed >= Duration::from_secs(8) {
+                state().lock().unwrap().restarting = None;
+                set_status("Process check failed - retry");
+                crate::prefs::broadcast();
+            }
+            return;
+        };
+        if pids.is_empty() {
+            {
+                let mut g = state().lock().unwrap();
+                g.restarting = None;
+                g.closed_path = None;
+            }
+            launch(Some(p));
+            crate::prefs::broadcast();
+        } else if !forced && elapsed >= Duration::from_secs(2) {
+            // The prior close left Layzee resident (or it ignored WM_CLOSE).
+            // Restart only on an explicit user request to activate Layzee.
+            let failed = terminate_exact(&p, pids);
+            state().lock().unwrap().restarting = Some((p, start, true));
+            set_status(if failed { "Restart blocked / access denied" } else { "Restarting..." });
+            crate::prefs::broadcast();
+        } else if elapsed >= Duration::from_secs(8) {
+            state().lock().unwrap().restarting = None;
+            set_status("Restart failed - retry");
+            crate::prefs::broadcast();
+        }
+        return;
+    }
     let pending = state().lock().unwrap().closing.clone();
     let Some((p, start)) = pending else { return; };
     if crate::prefs::get().external_notch {
@@ -175,12 +218,9 @@ pub fn tick() {
     }
 }
 
-// Only called from the explicitly labelled Force stop button. Recheck the
-// image path using the same process handle that will be terminated.
-pub fn force_stop() {
-    if crate::prefs::get().external_notch { return; }
-    let Some(p) = path() else { return; };
-    let Some(pids) = matching_pids(&p) else { set_status("Process check failed"); crate::prefs::broadcast(); return; };
+// Recheck the image path using the same process handle that will be
+// terminated. Never kill by filename alone or use a broad process-tree kill.
+fn terminate_exact(p: &str, pids: Vec<u32>) -> bool {
     let mut failed = false;
     for pid in pids {
         unsafe {
@@ -189,29 +229,44 @@ pub fn force_stop() {
             let mut len = buf.len() as u32;
             let matches = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
                 && same_exe(&String::from_utf16_lossy(&buf[..len as usize]), &p);
-            if matches && TerminateProcess(h, 0).is_err() { failed = true; }
+            if !matches || TerminateProcess(h, 0).is_err() { failed = true; }
             let _ = CloseHandle(h);
         }
     }
-    state().lock().unwrap().closing = Some((p, Instant::now()));
+    failed
+}
+
+pub fn force_stop() {
+    if crate::prefs::get().external_notch { return; }
+    let Some(p) = path() else { return; };
+    let Some(pids) = matching_pids(&p) else { set_status("Process check failed"); crate::prefs::broadcast(); return; };
+    let failed = terminate_exact(&p, pids);
+    {
+        let mut g = state().lock().unwrap();
+        g.closing = Some((p.clone(), Instant::now()));
+        g.closed_path = Some(p);
+    }
     set_status(if failed { "Stop failed / access denied" } else { "Stopping..." });
     crate::prefs::broadcast();
 }
 
 pub fn select_provider(mode: u8) {
-    let old = crate::prefs::get();
     if mode == 1 {
         state().lock().unwrap().closing = None;
-    } else if configured() {
-        request_close();
+    } else {
+        state().lock().unwrap().restarting = None;
+        if configured() { request_close(); }
     }
     crate::prefs::update(|s| {
         s.external_notch = mode == 1;
         s.notch_enabled = mode == 0;
     });
-    if mode == 1 && (!old.external_notch_autostart || old.external_notch) {
-        launch_now();
-    }
+    // Record this explicit selection before queued preference notifications;
+    // do not let sync() race the restart or create a second launch.
+    let s = crate::prefs::get();
+    let p = path();
+    state().lock().unwrap().last = Some((s.external_notch, s.external_notch_autostart, p));
+    if mode == 1 { launch_now(); }
     crate::prefs::broadcast();
 }
 
@@ -254,10 +309,26 @@ fn launch(p: Option<String>) {
     }
 }
 pub fn launch_now() {
-    if crate::prefs::get().external_notch {
-        launch(path());
-        crate::prefs::broadcast();
+    if !crate::prefs::get().external_notch { return; }
+    if state().lock().unwrap().restarting.is_some() { return; }
+    let p = path();
+    if let Some(ref exe) = p {
+        if valid_exe(exe) {
+            if let Some(pids) = matching_pids(exe) {
+                let was_closed = state().lock().unwrap().closed_path.as_ref().is_some_and(|old| same_exe(old, exe));
+                if !pids.is_empty() && (was_closed || visible_windows(exe, &pids, false) == 0) {
+                    visible_windows(exe, &pids, true);
+                    state().lock().unwrap().restarting = Some((exe.clone(), Instant::now(), false));
+                    set_status("Reopening Layzee...");
+                    crate::prefs::broadcast();
+                    return;
+                }
+            }
+        }
     }
+    state().lock().unwrap().closed_path = None;
+    launch(p);
+    crate::prefs::broadcast();
 }
 // Only act on a changed provider/path/autostart tuple; unrelated prefs
 // updates must never re-launch a program the user deliberately closed.
@@ -270,7 +341,7 @@ pub fn sync() {
         if g.last.as_ref() == Some(&next) { return; }
         g.last = Some(next);
     }
-    if s.external_notch && s.external_notch_autostart {
+    if s.external_notch && s.external_notch_autostart && state().lock().unwrap().restarting.is_none() {
         launch(p);
         crate::prefs::broadcast();
     }
