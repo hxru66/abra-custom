@@ -37,7 +37,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             s.inside = true;
             s.last = now;
-            if s.click.is_some() { let _ = SetLayeredWindowAttributes(h, COLORREF(0), 175, LWA_ALPHA); }
+            // Click-to-reveal uses an invisible edge rather than a painted handle.
             let mut t = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -59,6 +59,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !st.is_null() && (*st).click.is_some() => {
             let s = &mut *st;
+            // The strip can appear under a stationary cursor. Arm leave
+            // tracking even if a mouse-move message has not arrived yet.
+            if !s.inside {
+                s.inside = true;
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut t);
+            }
             s.pressed = true;
             s.double_ready = m == WM_LBUTTONDBLCLK;
             LRESULT(0)

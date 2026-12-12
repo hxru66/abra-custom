@@ -619,9 +619,9 @@ impl Dock {
                 }
                 DeckTrigger::Click | DeckTrigger::DoubleClick => {
                     s.configure_click(Some((STRIP_CLICK, self.trigger == DeckTrigger::DoubleClick)));
-                    let w = ((120.0 * self.dpi).round() as i32).clamp(1, self.win.0.max(1));
-                    let h = ((6.0 * self.dpi).round() as i32).max(3);
-                    s.place(self.area.x + (self.area.w - w) / 2, self.area.bottom() - h, w, h);
+                    // Two physical pixels across the selected Deck monitor.
+                    // Keep the hit target invisible and away from normal app controls.
+                    s.place(self.area.x, self.area.bottom() - 2, self.area.w.max(1), 2);
                 }
             }
         }
@@ -1891,10 +1891,11 @@ impl Dock {
         if self.edge_armed {
             self.edge_armed = false;
             self.start_grace();
-            // Allow the pointer to cross the configured margin and the
-            // opening animation. Normal leave-from-Deck is still 150ms.
+            // A click can now come from either end of the screen.
+            // Allow enough travel time to reach the centered Deck.
+            // Normal leave-from-Deck is still 150ms.
             if self.trigger != nacre_core::settings::DeckTrigger::Hover {
-                timer(self.hwnd, TIMER_GRACE, 450);
+                timer(self.hwnd, TIMER_GRACE, 1500);
             }
             self.update_visibility();
         }

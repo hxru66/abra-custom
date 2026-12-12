@@ -34,7 +34,7 @@ jobs:
       - name: Build installer and portable package
         shell: pwsh
         run: |
-          & .\installer\build-installer.ps1 -Version 0.6.1-custom.8.3
+          & .\installer\build-installer.ps1 -Version 0.6.1-custom.8.4
 
       - name: Upload Windows packages
         uses: actions/upload-artifact@v4

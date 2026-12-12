@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.6.1-custom.8.3"
+  #define AppVersion "0.6.1-custom.8.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
