@@ -100,6 +100,14 @@ fn same_exe(a: &str, b: &str) -> bool {
     }
 }
 
+// Compare exact configured executable for the Rail z-order integration.
+pub(crate) fn matches_provider_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() { return false; }
+    let Some(p) = path() else { return false; };
+    nacre_platform::wins::enumerate::exe_path_of_pid(pid)
+        .is_some_and(|actual| same_exe(&actual, &p))
+}
+
 fn matching_pids(p: &str) -> Option<Vec<u32>> {
     let name = Path::new(p).file_name()?.to_string_lossy();
     Some(processes()?.into_iter()
@@ -158,6 +166,9 @@ pub fn request_close() {
 // Timer-driven, no UI-thread sleep. Keep the native notch hidden while
 // Layzee still has a visible window, including when normal close is ignored.
 pub fn tick() {
+    // Newly created external windows can appear after the foreground hook.
+    // Repair only a real z-order inversion, without activating the window.
+    crate::topmost::keep_external_above_rail();
     let restarting = state().lock().unwrap().restarting.clone();
     if let Some((p, start, forced)) = restarting {
         if !crate::prefs::get().external_notch || !path().is_some_and(|now| same_exe(&now, &p)) {
