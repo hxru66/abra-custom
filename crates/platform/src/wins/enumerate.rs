@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
 };
 
 const HIDDEN_EXES: &[&str] = &[
@@ -87,6 +87,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 struct Ctx {
     own_pid: u32,
+    deck_filter: bool,
     out: Vec<Win>,
 }
 
@@ -101,6 +102,11 @@ unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     let app_window = ex & WS_EX_APPWINDOW.0 != 0;
+    // Non-activating utility/overlay windows generally have no taskbar entry.
+    // Honor explicit APPWINDOW and retain ordinary minimized windows.
+    if ctx.deck_filter && !app_window && ex & WS_EX_NOACTIVATE.0 != 0 {
+        return BOOL(1);
+    }
     if ex & WS_EX_TOOLWINDOW.0 != 0 && !app_window {
         return BOOL(1);
     }
@@ -142,7 +148,11 @@ unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 pub fn list(own_pid: u32) -> Vec<Win> {
-    let mut ctx = Ctx { own_pid, out: Vec::new() };
+    list_for_deck(own_pid, false)
+}
+
+pub fn list_for_deck(own_pid: u32, deck_filter: bool) -> Vec<Win> {
+    let mut ctx = Ctx { own_pid, deck_filter, out: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
     }

@@ -1,4 +1,6 @@
 mod custom_icons;
+mod hidden;
+pub use hidden::{hidden_apps, restore_hidden_app};
 pub mod menu;
 mod pins;
 mod preview;
@@ -83,6 +85,7 @@ const CMD_FORGET: usize = 12;
 const CMD_RESTART: usize = 13;
 const CMD_NEW_WINDOW: usize = 14;
 const CMD_PRIVATE_WINDOW: usize = 15;
+const CMD_HIDE_APP: usize = 16;
 const CMD_WINDOW: usize = 20;
 const CMD_STACK: usize = 100;
 const RECENTS_KEEP: usize = 8;
@@ -161,6 +164,8 @@ pub struct Dock {
     pins: Vec<Pin>,
     pins_path: PathBuf,
     recents: Vec<Pin>,
+    hidden: Vec<Pin>,
+    smart_filter: bool,
     recents_path: PathBuf,
     stack_files: Vec<String>,
     items: Vec<Item>,
@@ -393,6 +398,8 @@ impl Dock {
                 pins,
                 pins_path,
                 recents,
+                hidden: hidden_apps(),
+                smart_filter: crate::prefs::get().deck_smart_filter,
                 recents_path,
                 stack_files: Vec::new(),
                 items: vec![],
@@ -675,12 +682,14 @@ impl Dock {
     pub fn refresh_windows(&mut self) {
         kill(self.hwnd, TIMER_WINDOWS);
         *PENDING_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let wins = enumerate::list(std::process::id());
+        let wins = enumerate::list_for_deck(std::process::id(), self.smart_filter);
         tracker::prune(focus::is_alive);
         let mut items = merge(&self.pins, &wins, &tracker::recent, &mut self.seen);
         self.heal_pins(&mut items);
+        items.retain(|i| !hidden::contains(&self.hidden, &i.key));
         self.track_recents(&items);
         self.append_recents(&mut items);
+        items.retain(|i| !hidden::contains(&self.hidden, &i.key));
         let sig: Vec<_> = items.iter().map(|i| (i.key.clone(), i.pinned, i.hwnds.len(), i.path.clone())).collect();
         self.items = items;
         if sig != self.signature {
@@ -935,6 +944,13 @@ impl Dock {
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
+        let hidden = hidden_apps();
+        if self.hidden != hidden || self.smart_filter != s.deck_smart_filter {
+            self.hidden = hidden;
+            self.smart_filter = s.deck_smart_filter;
+            self.hide_popups();
+            self.refresh_windows();
+        }
         let key = (s.icon_style, s.icon_tint, s.icon_pack, crate::prefs::icon_dark());
         if key != self.icon_key {
             self.icon_key = key;
@@ -1416,6 +1432,7 @@ impl Dock {
             items.push(menu::Item::action(CMD_OPEN, crate::prefs::tr("Buka"), true));
             let can_pin = it.pinned || !it.path.contains('?');
             items.push(menu::Item::action(CMD_PIN, crate::prefs::tr(if it.pinned { "Hapus dari Deck" } else { "Simpan di Deck" }), can_pin));
+            items.push(menu::Item::action(CMD_HIDE_APP, "Hide from Deck", true));
             if !it.pinned && !it.running() {
                 items.push(menu::Item::action(CMD_FORGET, crate::prefs::tr("Hapus dari Deck"), true));
             }
@@ -1693,6 +1710,15 @@ impl Dock {
                     }
                     self.signature.clear();
                     self.refresh_windows();
+                }
+            }
+            CMD_HIDE_APP => {
+                if let Some(it) = &info.item {
+                    if hidden::hide_app(&it.path, &it.name) {
+                        self.hidden = hidden_apps();
+                        self.hide_popups();
+                        self.refresh_windows();
+                    }
                 }
             }
             CMD_FORGET => {

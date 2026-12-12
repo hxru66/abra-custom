@@ -106,6 +106,8 @@ enum Action {
     Meeting,
     Reveal(u8, nacre_core::settings::Reveal),
     DeckTrigger(nacre_core::settings::DeckTrigger),
+    DeckSmartFilter,
+    RestoreHidden(usize),
     CapLayout(nacre_core::notch::glance::Layout),
     CapDecor(nacre_core::notch::glance::Decor),
     CapToggle(u8),
@@ -961,6 +963,17 @@ impl Win {
                         RowDef::Slider(prefs::tr("Jarak dari tepi bawah"), s.dock_margin, 7),
                         RowDef::Slider(prefs::tr("Kebulatan sudut"), s.dock_round, 2),
                     ],
+                ),
+                (
+                    Some("Hidden Apps"),
+                    {
+                        let mut rows = vec![RowDef::Toggle("Smart Window Filtering", s.deck_smart_filter, Action::DeckSmartFilter)];
+                        rows.extend(crate::dock::hidden_apps().iter().enumerate().map(|(i, app)| {
+                            let name: String = app.name.chars().take(32).collect();
+                            RowDef::Pick("Show again", name, Action::RestoreHidden(i))
+                        }));
+                        rows
+                    },
                 ),
             ],
             2 => vec![(
@@ -1858,6 +1871,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::ReduceMotion) => prefs::update(|s| s.reduce_motion = !s.reduce_motion),
                 Some(Action::Meeting) => prefs::update(|s| s.meeting_companion = !s.meeting_companion),
                 Some(Action::DeckTrigger(t)) => prefs::update(|s| s.deck_trigger = t),
+                Some(Action::DeckSmartFilter) => prefs::update(|s| s.deck_smart_filter = !s.deck_smart_filter),
+                Some(Action::RestoreHidden(i)) => { crate::dock::restore_hidden_app(i); }
                 Some(Action::Reveal(part, r)) => prefs::update(|s| match part {
                     0 => s.dock_reveal = r,
                     1 => s.rail_reveal = r,
