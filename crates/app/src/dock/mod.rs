@@ -184,6 +184,7 @@ pub struct Dock {
     trash_full: bool,
     worker: icons::Worker,
     plates: bool,
+    apps_icon: bool,
 
     tracking: bool,
     region_full: bool,
@@ -417,6 +418,7 @@ impl Dock {
                 trash_full: nacre_platform::recycle::is_full(),
                 worker,
                 plates: crate::prefs::get().dock_plates,
+                apps_icon: crate::prefs::get().deck_apps_icon,
                 tracking: false,
                 region_full: false,
                 cursor: None,
@@ -694,7 +696,7 @@ impl Dock {
         items.retain(|i| !hidden::contains(&self.hidden, &i.key) && self.external_hidden.as_deref() != Some(i.key.as_str()));
         let sig: Vec<_> = items.iter().map(|i| (i.key.clone(), i.pinned, i.hwnds.len(), i.path.clone())).collect();
         self.items = items;
-        if sig != self.signature {
+        if sig != self.signature || self.entries.is_empty() {
             self.signature = sig;
             self.rebuild();
             if self.locked_preview.is_some() { self.show_preview(); }
@@ -717,7 +719,14 @@ impl Dock {
         self.entries.clear();
         self.slots.clear();
         self.entries.push(Entry::Start);
-        self.entries.push(Entry::Launchpad);
+        if self.apps_icon {
+            self.entries.push(Entry::Launchpad);
+        }
+        // Keep system launchers distinct from app icons. When the list
+        // is empty, the existing utility separator serves both groups.
+        if !self.items.is_empty() {
+            self.entries.push(Entry::Sep);
+        }
         let pinned = self.items.iter().filter(|i| i.pinned).count();
         for i in 0..self.items.len() {
             if i == pinned && pinned > 0 {
@@ -739,7 +748,7 @@ impl Dock {
         }
         self.views.clear();
         let icon = self.m.icon;
-        if !icons::is_themed(LAUNCHPAD_KEY) && !self.surfaces.contains_key(LAUNCHPAD_KEY) {
+        if self.apps_icon && !icons::is_themed(LAUNCHPAD_KEY) && !self.surfaces.contains_key(LAUNCHPAD_KEY) {
             let px = ((self.m.icon * self.m.max_scale * 1.15) as i32).clamp(64, 256) as u32;
             let p = crate::prefs::get();
             let data = nacre_core::iconplate::style_icon_v(&nacre_core::iconplate::launchpad_icon(px), p.icon_style, p.icon_tint, crate::prefs::icon_dark());
@@ -946,6 +955,14 @@ impl Dock {
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
+        if self.apps_icon != s.deck_apps_icon {
+            self.apps_icon = s.deck_apps_icon;
+            self.hide_popups();
+            self.press = None;
+            self.dragging = None;
+            self.rebuild();
+            self.refresh_windows();
+        }
         let hidden = hidden_apps();
         let external_hidden = crate::external_notch::hidden_key();
         if self.hidden != hidden || self.smart_filter != s.deck_smart_filter || self.external_hidden != external_hidden {

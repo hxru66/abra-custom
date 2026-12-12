@@ -149,6 +149,7 @@ enum Action {
     DockPlates,
     IconPack,
     DownloadsStack,
+    DeckAppsIcon,
     RecentApps,
     AboveFull,
     ClipHistory,
@@ -988,6 +989,7 @@ impl Win {
                         RowDef::Seg("Start Menu", vec![("Windows Default", Action::DeckStartWinKey(false)), ("Windows Key", Action::DeckStartWinKey(true))], if s.deck_start_win_key { 1 } else { 0 }),
                         RowDef::Seg(prefs::tr("Efek minimize"), vec![(prefs::tr("Funnel"), Action::MinEffect(0)), (prefs::tr("Skala"), Action::MinEffect(1))], s.min_effect as usize),
                         RowDef::Toggle(prefs::tr("Ikon seragam (squircle)"), s.dock_plates, Action::DockPlates),
+                        RowDef::Toggle("Show Apps Icon", s.deck_apps_icon, Action::DeckAppsIcon),
                         RowDef::Toggle(prefs::tr("Tumpukan Unduhan"), s.downloads_stack, Action::DownloadsStack),
                         RowDef::Toggle(prefs::tr("App terakhir dipakai"), s.recent_apps, Action::RecentApps),
                     ],
@@ -1992,6 +1994,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::DockPlates) => prefs::update(|s| s.dock_plates = !s.dock_plates),
                 Some(Action::IconPack) => prefs::update(|s| s.icon_pack = !s.icon_pack),
                 Some(Action::DownloadsStack) => prefs::update(|s| s.downloads_stack = !s.downloads_stack),
+                Some(Action::DeckAppsIcon) => prefs::update(|s| s.deck_apps_icon = !s.deck_apps_icon),
                 Some(Action::RecentApps) => prefs::update(|s| s.recent_apps = !s.recent_apps),
                 Some(Action::HideIcons) => prefs::update(|s| s.hide_desktop_icons = !s.hide_desktop_icons),
                 Some(Action::BarStyle(m)) => prefs::update(|s| match m {
