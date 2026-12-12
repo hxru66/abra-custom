@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, APPBARDATA,
@@ -25,6 +25,7 @@ static HIDDEN: AtomicBool = AtomicBool::new(false);
 struct Active {
     marker: Marker,
     path: PathBuf,
+    guard_ready: bool,
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 static HOOKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -134,12 +135,33 @@ pub fn marker_exists(path: &Path) -> bool {
     path.exists()
 }
 
+// Only undo the bit ABRA added, and only on the same Explorer window.
+// Used both by the running app and the out-of-process recovery guard.
+fn restore_tray_layer(layer: Option<(isize, u32)>) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, SetLayeredWindowAttributes, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOMOVE};
+    let Some((raw, expected_pid)) = layer else { return true; };
+    let Some(h) = primary() else { return true; };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+    if h.0 as isize != raw || pid != expected_pid || pid == 0 { return true; }
+    unsafe {
+        let style = GetWindowLongW(h, GWL_EXSTYLE);
+        if style as u32 & WS_EX_LAYERED.0 == 0 { return true; }
+        // Restore opacity even if removing the style fails.
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowLongW(h, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as i32));
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0
+    }
+}
+
 pub fn restore_marker(m: &Marker) -> bool {
     let Some(p) = primary() else { return false };
     HIDDEN.store(false, Ordering::Relaxed);
+    let layer_ok = restore_tray_layer(m.tray_layer);
     abm_set_state(p, if m.abstate >= 0 { m.abstate } else { ABS_ALWAYSONTOP });
     place_and_show(p, m.primary);
-    let mut ok = unsafe { IsWindowVisible(p).as_bool() } && rect_of(p).is_some_and(|r| r.is_placed());
+    let mut ok = layer_ok && unsafe { IsWindowVisible(p).as_bool() } && rect_of(p).is_some_and(|r| r.is_placed());
     let mons = crate::monitors::list();
     let mut taken: Vec<nacre_core::display::Area> = Vec::new();
     for s in secondaries() {
@@ -241,11 +263,15 @@ pub fn hide(marker_path: &Path, guard_exe: &Path) -> Result<(), String> {
     }
 
     write_marker(marker_path, &m).map_err(|e| format!("marker: {e}"))?;
-    if let Err(e) = super::guard_spawn::spawn_once(guard_exe, pid, marker_path) {
-        crate::log::line("taskbar", &format!("guard tidak bisa dijalankan, taskbar tetap disembunyikan: {e}"));
-    }
+    let guard_ready = match super::guard_spawn::spawn_once(guard_exe, pid, marker_path) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::log::line("taskbar", &format!("guard tidak bisa dijalankan, taskbar tetap disembunyikan: {e}"));
+            false
+        }
+    };
 
-    *lock(&ACTIVE) = Some(Active { marker: m, path: marker_path.to_path_buf() });
+    *lock(&ACTIVE) = Some(Active { marker: m, path: marker_path.to_path_buf(), guard_ready });
     abm_set_state(p, ABS_AUTOHIDE);
     park(p);
     for s in secondaries() {
@@ -349,6 +375,7 @@ static TRAY_BUSY: AtomicBool = AtomicBool::new(false);
 static TRAY_CANCEL: AtomicBool = AtomicBool::new(false);
 // If Explorer rejects concealment, keep the known working bridge for this session.
 static TRAY_CONCEAL_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static TRAY_ALPHA_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TRAY_REVEAL: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn tray_reveal_active() -> bool {
@@ -363,10 +390,51 @@ fn renew_tray_reveal_if_needed() {
     if is_hidden() && tray_reveal_active() { renew_tray_reveal(); }
 }
 
+// Record recovery state on disk BEFORE changing the cross-process HWND.
+// Skip already-layered taskbars so existing transparency tools are untouched.
+fn prepare_tray_alpha(a: &mut Active, h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, SetLayeredWindowAttributes, LWA_ALPHA};
+    if !a.guard_ready || TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire) { return false; }
+    if a.marker.tray_layer.is_some() { return true; }
+    if unsafe { IsWindowVisible(h).as_bool() } { return false; }
+    let style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) };
+    if style as u32 & WS_EX_LAYERED.0 != 0 { return false; }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+    if pid == 0 { return false; }
+    a.marker.tray_layer = Some((h.0 as isize, pid));
+    if write_marker(&a.path, &a.marker).is_err() {
+        a.marker.tray_layer = None;
+        return false;
+    }
+    let ok = unsafe {
+        SetWindowLongW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+        GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
+            && SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_ok()
+    };
+    if !ok {
+        TRAY_ALPHA_UNSUPPORTED.store(true, Ordering::Release);
+        clear_tray_alpha(a);
+    }
+    crate::log::line("tray", &format!("temporary zero-alpha taskbar={ok}"));
+    ok
+}
+
+fn clear_tray_alpha(a: &mut Active) {
+    if a.marker.tray_layer.is_none() { return; }
+    if restore_tray_layer(a.marker.tray_layer) {
+        let old = a.marker.tray_layer.take();
+        if write_marker(&a.path, &a.marker).is_err() { a.marker.tray_layer = old; }
+    } else {
+        TRAY_ALPHA_UNSUPPORTED.store(true, Ordering::Release);
+        crate::log::line("tray", "layer cleanup deferred to recovery");
+    }
+}
+
 fn finish_tray_reveal() {
     // Keep the crash-recovery marker and original appbar state unchanged.
     // If takeover was turned off in the meantime, do not hide Explorer.
-    let active = lock(&ACTIVE);
+    let mut active = lock(&ACTIVE);
     let had = lock(&TRAY_REVEAL).take().is_some();
     if had && active.is_some() && is_hidden() {
         if let Some(h) = primary() {
@@ -375,6 +443,7 @@ fn finish_tray_reveal() {
         }
         crate::log::line("tray", "temporary taskbar reveal restored");
     }
+    if let Some(a) = active.as_mut() { clear_tray_alpha(a); }
 }
 
 pub fn tray_tick() {
@@ -386,12 +455,13 @@ pub fn tray_tick() {
 pub fn tray_busy() -> bool { TRAY_BUSY.load(Ordering::Acquire) }
 
 fn temporarily_reveal_primary() -> bool {
-    let active = lock(&ACTIVE);
+    let mut active = lock(&ACTIVE);
     if !is_hidden() { return true; }
-    let Some(a) = active.as_ref() else { return false };
+    let Some(a) = active.as_mut() else { return false };
     let Some(h) = primary() else { return false };
     let Some(r) = a.marker.primary.filter(|r| r.is_placed()) else { return false };
     renew_tray_reveal();
+    if !TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire) { prepare_tray_alpha(a, h); }
     // Re-enable the taskbar layout during UIA discovery. A merely visible
     // taskbar with auto-hide still enabled can leave its XAML controls stale.
     abm_set_state(h, ABS_ALWAYSONTOP);
@@ -555,11 +625,12 @@ fn settle_overflow(h: HWND, area: nacre_core::display::Area, x: i32, top: i32) {
 // appbar layout and its on-screen coordinates untouched until session cleanup.
 // Retain the reveal lease so the enforcer does not park or relocate Explorer.
 fn conceal_primary_after_open() -> bool {
-    let active = lock(&ACTIVE);
+    let mut active = lock(&ACTIVE);
     if active.is_none() || !is_hidden() || !tray_reveal_active() { return false; }
     let Some(h) = primary() else { return false; };
     renew_tray_reveal();
     unsafe { let _ = ShowWindow(h, SW_HIDE); }
+    if let Some(a) = active.as_mut() { clear_tray_alpha(a); }
     true
 }
 
@@ -567,7 +638,19 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
     // Let the Rail click finish before opening the native flyout.
     std::thread::sleep(Duration::from_millis(120));
     if TRAY_CANCEL.load(Ordering::Relaxed) { return false; }
-    let Some(h) = discover_overflow() else { return false; };
+    let first = discover_overflow();
+    let alpha_applied = lock(&ACTIVE).as_ref().is_some_and(|a| a.marker.tray_layer.is_some());
+    let h = if let Some(h) = first {
+        h
+    } else if alpha_applied && !TRAY_CANCEL.load(Ordering::Relaxed) {
+        // Some Explorer builds do not expose UIA while alpha is zero.
+        // Restore the exact known working 8.5 path once per process.
+        TRAY_ALPHA_UNSUPPORTED.store(true, Ordering::Release);
+        finish_tray_reveal();
+        crate::log::line("tray", "zero-alpha discovery failed; retrying 8.5 bridge");
+        let Some(h) = discover_overflow() else { return false; };
+        h
+    } else { return false; };
     settle_overflow(h, area, x, top);
     if TRAY_CANCEL.load(Ordering::Relaxed) || overflow_window().is_none() { return true; }
 

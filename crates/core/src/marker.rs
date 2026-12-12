@@ -17,12 +17,14 @@ pub struct Marker {
     pub abstate: i32,
     pub pid: u32,
     pub primary: Option<Rect>,
+    // HWND and Explorer PID of a taskbar to which ABRA added WS_EX_LAYERED.
+    pub tray_layer: Option<(isize, u32)>,
     pub secondaries: Vec<(isize, Rect)>,
 }
 
 impl Marker {
     pub fn new(abstate: i32, pid: u32) -> Self {
-        Marker { abstate, pid, primary: None, secondaries: Vec::new() }
+        Marker { abstate, pid, primary: None, tray_layer: None, secondaries: Vec::new() }
     }
 
     pub fn serialize(&self) -> String {
@@ -30,6 +32,7 @@ impl Marker {
         if let Some(r) = self.primary {
             s.push_str(&format!("primary={},{},{},{}\n", r.left, r.top, r.right, r.bottom));
         }
+        if let Some((h, pid)) = self.tray_layer { s.push_str(&format!("tray_layer={h},{pid}\n")); }
         let mut sec = self.secondaries.clone();
         sec.sort_by_key(|(h, _)| *h);
         for (h, r) in sec {
@@ -42,6 +45,7 @@ impl Marker {
         let mut abstate = -1;
         let mut pid = None;
         let mut primary = None;
+        let mut tray_layer = None;
         let mut secondaries = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -51,13 +55,16 @@ impl Marker {
                 pid = Some(v.parse().ok()?);
             } else if let Some(v) = line.strip_prefix("primary=") {
                 primary = Some(parse_rect(v.split(',').collect::<Vec<_>>().as_slice())?);
+            } else if let Some(v) = line.strip_prefix("tray_layer=") {
+                let (h, pid) = v.split_once(',')?;
+                tray_layer = Some((h.parse().ok()?, pid.parse().ok()?));
             } else if let Some(v) = line.strip_prefix("secondary=") {
                 let parts: Vec<&str> = v.split(',').collect();
                 let (h, rest) = parts.split_first()?;
                 secondaries.push((h.parse().ok()?, parse_rect(rest)?));
             }
         }
-        Some(Marker { abstate, pid: pid?, primary, secondaries })
+        Some(Marker { abstate, pid: pid?, primary, tray_layer, secondaries })
     }
 
     pub fn secondary_rect(&self, hwnd: isize) -> Option<Rect> {
@@ -81,6 +88,7 @@ mod tests {
         Marker {
             abstate: 2,
             pid: 4242,
+            tray_layer: Some((1234, 5678)),
             primary: Some(Rect { left: 0, top: 1032, right: 1920, bottom: 1080 }),
             secondaries: vec![
                 (900, Rect { left: 1920, top: 1032, right: 3840, bottom: 1080 }),
@@ -96,6 +104,7 @@ mod tests {
         assert_eq!(back.abstate, 2);
         assert_eq!(back.pid, 4242);
         assert_eq!(back.primary, m.primary);
+        assert_eq!(back.tray_layer, m.tray_layer);
         assert_eq!(back.secondary_rect(100), Some(Rect { left: -1920, top: 1032, right: 0, bottom: 1080 }));
         assert_eq!(back.secondary_rect(900), m.secondary_rect(900));
         assert_eq!(back.secondaries.len(), 2);
