@@ -373,7 +373,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONINFORMA
 
 static TRAY_BUSY: AtomicBool = AtomicBool::new(false);
 static TRAY_CANCEL: AtomicBool = AtomicBool::new(false);
-// If Explorer rejects concealment, keep the known working bridge for this session.
+// Fallback flags are scoped to a single flyout opening, not the process.
 static TRAY_CONCEAL_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TRAY_ALPHA_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TRAY_REVEAL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -394,21 +394,43 @@ fn renew_tray_reveal_if_needed() {
 // Skip already-layered taskbars so existing transparency tools are untouched.
 fn prepare_tray_alpha(a: &mut Active, h: HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, SetLayeredWindowAttributes, LWA_ALPHA};
-    if !a.guard_ready || TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire) { return false; }
-    if a.marker.tray_layer.is_some() { return true; }
-    if unsafe { IsWindowVisible(h).as_bool() } { return false; }
-    let style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) };
-    if style as u32 & WS_EX_LAYERED.0 != 0 { return false; }
+    if !a.guard_ready || TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire) {
+        crate::log::line("tray", "alpha skipped: guard unavailable or opening fallback");
+        return false;
+    }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
     if pid == 0 { return false; }
-    a.marker.tray_layer = Some((h.0 as isize, pid));
-    if write_marker(&a.path, &a.marker).is_err() {
-        a.marker.tray_layer = None;
-        return false;
+    let identity = (h.0 as isize, pid);
+    // A restarted Explorer has a new HWND/PID. Never inherit ownership.
+    if a.marker.tray_layer.is_some() && a.marker.tray_layer != Some(identity) {
+        clear_tray_alpha(a);
+        if a.marker.tray_layer.is_some() { return false; }
     }
+    let owned = a.marker.tray_layer == Some(identity);
+    let style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) };
+    if !owned {
+        if unsafe { IsWindowVisible(h).as_bool() } {
+            crate::log::line("tray", "alpha skipped: taskbar already visible");
+            return false;
+        }
+        if style as u32 & WS_EX_LAYERED.0 != 0 {
+            crate::log::line("tray", "alpha skipped: existing layer not owned by ABRA");
+            return false;
+        }
+        a.marker.tray_layer = Some(identity);
+        if write_marker(&a.path, &a.marker).is_err() {
+            a.marker.tray_layer = None;
+            crate::log::line("tray", "alpha skipped: recovery marker write failed");
+            return false;
+        }
+    }
+    // Keep our layer while takeover hides the bar. Reapply alpha before each
+    // reveal, including repeated discovery, rather than assuming it survived.
     let ok = unsafe {
-        SetWindowLongW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+        if style as u32 & WS_EX_LAYERED.0 == 0 {
+            SetWindowLongW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+        }
         GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
             && SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_ok()
     };
@@ -416,7 +438,7 @@ fn prepare_tray_alpha(a: &mut Active, h: HWND) -> bool {
         TRAY_ALPHA_UNSUPPORTED.store(true, Ordering::Release);
         clear_tray_alpha(a);
     }
-    crate::log::line("tray", &format!("temporary zero-alpha taskbar={ok}"));
+    crate::log::line("tray", &format!("temporary zero-alpha taskbar={ok} reused={owned}"));
     ok
 }
 
@@ -443,7 +465,18 @@ fn finish_tray_reveal() {
         }
         crate::log::line("tray", "temporary taskbar reveal restored");
     }
-    if let Some(a) = active.as_mut() { clear_tray_alpha(a); }
+    // Keep our recovery-recorded layer across successful hidden sessions.
+    // On fallback, remove it so the native visible taskbar remains usable.
+    if let Some(a) = active.as_mut() {
+        if !is_hidden() || TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire)
+            || TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire)
+            || primary().is_none_or(|h| unsafe { IsWindowVisible(h).as_bool() })
+        {
+            clear_tray_alpha(a);
+        } else if a.marker.tray_layer.is_some() {
+            crate::log::line("tray", "owned alpha retained for next opening");
+        }
+    }
 }
 
 pub fn tray_tick() {
@@ -461,13 +494,28 @@ fn temporarily_reveal_primary() -> bool {
     let Some(h) = primary() else { return false };
     let Some(r) = a.marker.primary.filter(|r| r.is_placed()) else { return false };
     renew_tray_reveal();
-    if !TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire) { prepare_tray_alpha(a, h); }
+    if !TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire) && !TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire) {
+        prepare_tray_alpha(a, h);
+    } else {
+        clear_tray_alpha(a);
+    }
     // Re-enable the taskbar layout during UIA discovery. A merely visible
     // taskbar with auto-hide still enabled can leave its XAML controls stale.
     abm_set_state(h, ABS_ALWAYSONTOP);
     unsafe {
         let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    // Appbar state changes can recreate/reset composition attributes.
+    // Reapply only the layer whose ownership was recorded before showing.
+    if a.marker.tray_layer == Some((h.0 as isize, {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+        pid
+    })) && !TRAY_ALPHA_UNSUPPORTED.load(Ordering::Acquire)
+        && !TRAY_CONCEAL_UNSUPPORTED.load(Ordering::Acquire)
+    {
+        prepare_tray_alpha(a, h);
     }
     crate::log::line("tray", "primary taskbar temporarily restored");
     true
@@ -625,12 +673,13 @@ fn settle_overflow(h: HWND, area: nacre_core::display::Area, x: i32, top: i32) {
 // appbar layout and its on-screen coordinates untouched until session cleanup.
 // Retain the reveal lease so the enforcer does not park or relocate Explorer.
 fn conceal_primary_after_open() -> bool {
-    let mut active = lock(&ACTIVE);
+    let active = lock(&ACTIVE);
     if active.is_none() || !is_hidden() || !tray_reveal_active() { return false; }
     let Some(h) = primary() else { return false; };
     renew_tray_reveal();
     unsafe { let _ = ShowWindow(h, SW_HIDE); }
-    if let Some(a) = active.as_mut() { clear_tray_alpha(a); }
+    // Do not strip the owned layer here: Explorer may retain its own
+    // transitional layered style, which prevented the next zero-alpha reveal.
     true
 }
 
@@ -644,7 +693,7 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
         h
     } else if alpha_applied && !TRAY_CANCEL.load(Ordering::Relaxed) {
         // Some Explorer builds do not expose UIA while alpha is zero.
-        // Restore the exact known working 8.5 path once per process.
+        // Restore the known working 8.5 path once per opening.
         TRAY_ALPHA_UNSUPPORTED.store(true, Ordering::Release);
         finish_tray_reveal();
         crate::log::line("tray", "zero-alpha discovery failed; retrying 8.5 bridge");
@@ -665,6 +714,7 @@ fn run_tray_bridge(area: nacre_core::display::Area, x: i32, top: i32) -> bool {
             anchor_overflow(current, area, x, top);
             if primary().is_some_and(|p| unsafe { IsWindowVisible(p).as_bool() }) {
                 TRAY_CONCEAL_UNSUPPORTED.store(true, Ordering::Release);
+                if let Some(a) = lock(&ACTIVE).as_mut() { clear_tray_alpha(a); }
                 crate::log::line("tray", "Explorer reshown taskbar; keeping native fallback");
             } else {
                 crate::log::line("tray", "native overflow retained with taskbar hidden");
@@ -700,6 +750,8 @@ pub fn open_tray(area: nacre_core::display::Area, x: i32, top: i32) {
         return;
     }
     TRAY_CANCEL.store(false, Ordering::Relaxed);
+    TRAY_ALPHA_UNSUPPORTED.store(false, Ordering::Release);
+    TRAY_CONCEAL_UNSUPPORTED.store(false, Ordering::Release);
     if std::thread::Builder::new().name("abra-tray-bridge".into()).spawn(move || {
         let session = TraySession;
         let ok = run_tray_bridge(area, x, top);
